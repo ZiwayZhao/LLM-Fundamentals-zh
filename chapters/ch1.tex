@@ -1,0 +1,1281 @@
+\chapter{Neural Network Basics / \cn{神经网络基础}}
+\label{ch:nn-basics}
+
+% ── 本章要点 ──
+\begin{examtip}[本章知识要点]
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{节} & \textbf{内容} \\
+\midrule
+\S\ref{sec:ch1-mlp} 多层感知机 & 单个神经元的计算、层的矩阵表示、批处理、线性层的反向传播 \\
+\S\ref{sec:ch1-activation} 激活函数 & Sigmoid, Tanh, Softmax, ReLU, Leaky ReLU, Swish, GLU, SwiGLU \\
+\S\ref{sec:ch1-gradients} 梯度 & 导数、梯度、Jacobian、Hessian、链式法则、常用导数 \\
+\S\ref{sec:ch1-backprop} 反向传播 & 计算图、上游/下游梯度、自动微分、梯度检查、激活检查点 \\
+\S\ref{sec:ch1-optimizers} 优化器 & SGD、Adam、AdamW、梯度裁剪 \\
+\S\ref{sec:ch1-lr} 学习率 & 学习率预热 \\
+\bottomrule
+\end{tabularx}
+\end{examtip}
+
+% ── 词汇表 ──
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch1:vocab}
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{English} & \textbf{中文} & \textbf{首次出现} \\
+\midrule
+multi-layer perceptron (MLP) & 多层感知机 & \S\ref{sec:ch1-mlp} \\
+feed-forward network (FFN) & 前馈网络 & \S\ref{sec:ch1-mlp} \\
+activation function & 激活函数 & \S\ref{sec:ch1-activation} \\
+vanishing gradient & 梯度消失 & \S\ref{sec:ch1-activation} \\
+dying ReLU & 死亡 ReLU & \S\ref{sec:ch1-activation} \\
+Jacobian & 雅可比矩阵 & \S\ref{sec:ch1-gradients} \\
+Hessian & 海森矩阵 & \S\ref{sec:ch1-gradients} \\
+chain rule & 链式法则 & \S\ref{sec:ch1-gradients} \\
+backpropagation & 反向传播 & \S\ref{sec:ch1-backprop} \\
+computation graph & 计算图 & \S\ref{sec:ch1-backprop} \\
+activation checkpointing & 激活检查点 & \S\ref{sec:ch1-backprop} \\
+optimizer & 优化器 & \S\ref{sec:ch1-optimizers} \\
+momentum & 动量 & \S\ref{sec:ch1-optimizers} \\
+weight decay & 权重衰减 & \S\ref{sec:ch1-optimizers} \\
+gradient clipping & 梯度裁剪 & \S\ref{sec:ch1-optimizers} \\
+warmup & 预热 & \S\ref{sec:ch1-lr} \\
+\bottomrule
+\end{tabularx}
+\end{vocab}
+
+% ============================================================
+\section{Multi-layer Perceptrons / \cn{多层感知机}}
+\label{sec:ch1-mlp}
+% ============================================================
+
+\begin{definition}{Multi-layer Perceptron / 多层感知机}{ch1:def:mlp}
+\vocabterm{Multi-layer perceptron}{多层感知机}（MLP）是一种全连接网络，包含一个输入层、至少一个隐藏层和一个输出层。MLP 常与 \vocabterm{feed-forward network}{前馈网络}（FFN）互换使用，尽管从技术上说 FFN 是更广义的概念——信息只沿一个方向流动的网络。
+\end{definition}
+
+\subsection{单个神经元 / A Single Neuron}
+
+一个神经元的计算过程是：对输入求加权和，加上偏置，再通过一个激活函数。具体地：
+\begin{itemize}
+    \item $\mathbf{x} \in \mathbb{R}^n$：输入向量（来自前一层的激活值）
+    \item $\mathbf{w} \in \mathbb{R}^n$：权重向量（连向该神经元的边权重）
+    \item $b \in \mathbb{R}$：偏置
+    \item $f$：激活函数
+\end{itemize}
+\begin{equation}
+\label{eq:ch1:neuron}
+    y = f\!\left(\sum_{i=1}^n w_i x_i + b\right) = f(\mathbf{w}^\top \mathbf{x} + b)
+\end{equation}
+
+\begin{remark}
+翻译成人话：一个神经元做的事情就是——把输入的每一维乘以对应的权重，全部加起来，再加一个偏置项，最后通过激活函数"挤一下"。权重决定了"关注输入的哪些维度、关注多少"，偏置决定了"在什么阈值上激活"。
+\end{remark}
+
+\subsection{层的矩阵表示 / Matrix Form of a Layer}
+
+一个包含 $n_{\text{in}}$ 个输入和 $n_{\text{out}}$ 个神经元的层，可以通过矩阵乘法一次性计算。对于单个输入 $\mathbf{x} \in \mathbb{R}^{n_{\text{in}}}$：
+\begin{itemize}
+    \item 将所有权重向量堆叠成权重矩阵 $W \in \mathbb{R}^{n_{\text{out}} \times n_{\text{in}}}$，其中每一行是一个神经元的权重
+    \item 将偏置堆叠成向量 $\mathbf{b} \in \mathbb{R}^{n_{\text{out}}}$
+    \item 输出隐藏状态 $\mathbf{h} \in \mathbb{R}^{n_{\text{out}}}$
+\end{itemize}
+\begin{equation}
+\label{eq:ch1:layer-single}
+    \mathbf{h} = f(W\mathbf{x} + \mathbf{b})
+\end{equation}
+
+\subsection{批处理 / Batch Processing}
+
+在实际训练中，我们同时处理一个批次（batch）的 $m$ 个输入。此时将输入排成矩阵 $X \in \mathbb{R}^{m \times n_{\text{in}}}$（每个样本占一行），并且约定权重矩阵的形状变为 $W \in \mathbb{R}^{n_{\text{in}} \times n_{\text{out}}}$（每一列对应一个神经元的权重）：
+\begin{equation}
+\label{eq:ch1:layer-batch}
+    H = f(XW + \mathbf{b})
+\end{equation}
+其中 $\mathbf{b}$ 被广播（broadcast）为 $m \times n_{\text{out}}$ 的形状。
+
+\begin{warningbox}[数学符号 vs.\ PyTorch 实现]
+在数学记号中，线性层接受 $X \in \mathbb{R}^{m \times n_{\text{in}}}$，权重为 $W \in \mathbb{R}^{n_{\text{in}} \times n_{\text{out}}}$，计算 $XW + b$。
+
+但在 PyTorch 中，权重矩阵实际存储为 $n_{\text{out}} \times n_{\text{in}}$。前向传播计算的是 $X W^\top$，即 $(m, n_{\text{in}}) \times (n_{\text{in}}, n_{\text{out}})$。这个转置操作几乎是免费的（只改变步幅 stride），而且这样做的好处是：$W$ 的梯度自然地算出来就是 $n_{\text{out}} \times n_{\text{in}}$，与 $W$ 本身的形状匹配。
+\end{warningbox}
+
+\subsection{线性层的反向传播 / Backprop for a Linear Layer}
+
+考虑 $Z = XW + b$，其反向传播公式为：
+\begin{align}
+\frac{\partial L}{\partial X} &= \frac{\partial L}{\partial Z} W^\top
+\quad \underbrace{(m, n_{\text{out}}) \times (n_{\text{out}}, n_{\text{in}})}_{\text{结果: } (m, n_{\text{in}})}
+\label{eq:ch1:grad-X} \\[0.8em]
+\frac{\partial L}{\partial W} &= X^\top \frac{\partial L}{\partial Z}
+\quad \underbrace{(n_{\text{in}}, m) \times (m, n_{\text{out}})}_{\text{结果: } (n_{\text{in}}, n_{\text{out}})}
+\label{eq:ch1:grad-W}
+\end{align}
+
+对于偏置 $\mathbf{b} \in \mathbb{R}^{n_{\text{out}}}$，同一个偏置被加到每一个样本上，因此每个样本都会为 $\mathbf{b}$ 产生梯度，需要在 batch 维度上求和：
+\begin{equation}
+\label{eq:ch1:grad-b}
+    \frac{\partial L}{\partial b_j} = \sum_{i=1}^m \frac{\partial L}{\partial z_{ij}}
+\end{equation}
+
+\begin{keypoint}
+理解批处理梯度的直觉方法：先对单个样本推导 Jacobian（这样公式干净、二维的），然后考虑 batch 维度的处理规则：
+\begin{itemize}
+    \item 如果张量是\textbf{跨 batch 共享的}（如权重 $W$），则 batch 维度被\textbf{求和消去} $\to$ 收缩（矩阵乘法中 batch 维是内维度）
+    \item 如果张量是\textbf{不共享的}（如激活值 $X$），则 batch 维度被\textbf{保留} $\to$ 堆叠
+\end{itemize}
+\end{keypoint}
+
+\begin{remark}
+在 PyTorch 中，$W \in \mathbb{R}^{n_{\text{out}} \times n_{\text{in}}}$，计算 $Z = XW^\top$。此时梯度变为：
+\begin{align*}
+\frac{\partial L}{\partial X} &= \frac{\partial L}{\partial Z} W
+\quad (m, n_{\text{out}}) \times (n_{\text{out}}, n_{\text{in}}) = (m, n_{\text{in}}) \\[0.5em]
+\frac{\partial L}{\partial W} &= \left(\frac{\partial L}{\partial Z}\right)^\top X
+\quad (n_{\text{out}}, m) \times (m, n_{\text{in}}) = (n_{\text{out}}, n_{\text{in}})
+\end{align*}
+\end{remark}
+
+% ── MLP前向传播示意图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    neuron/.style={circle, draw=defblue, fill=lightblue, minimum size=22pt, inner sep=0pt, font=\small},
+    input/.style={circle, draw=thmgreen, fill=lightgreen, minimum size=22pt, inner sep=0pt, font=\small},
+    output/.style={circle, draw=exorange, fill=lightyellow, minimum size=22pt, inner sep=0pt, font=\small},
+    edge/.style={-Stealth, thick, draw=textmuted},
+    layer label/.style={font=\small\bfseries, color=textmain}
+]
+
+% Input layer
+\foreach \i in {1,2,3} {
+    \node[input] (I\i) at (0, -\i*1.3+0.65) {$x_{\i}$};
+}
+
+% Hidden layer 1
+\foreach \j in {1,2,3,4} {
+    \node[neuron] (H1\j) at (3, -\j*1.1+0.55) {$h_{\j}^{(1)}$};
+}
+
+% Hidden layer 2
+\foreach \k in {1,2,3} {
+    \node[neuron] (H2\k) at (6, -\k*1.3+0.65) {$h_{\k}^{(2)}$};
+}
+
+% Output layer
+\foreach \l in {1,2} {
+    \node[output] (O\l) at (9, -\l*1.3) {$y_{\l}$};
+}
+
+% Edges: input -> hidden 1
+\foreach \i in {1,2,3} {
+    \foreach \j in {1,2,3,4} {
+        \draw[edge, draw=textmuted!40] (I\i) -- (H1\j);
+    }
+}
+
+% Edges: hidden 1 -> hidden 2
+\foreach \j in {1,2,3,4} {
+    \foreach \k in {1,2,3} {
+        \draw[edge, draw=textmuted!40] (H1\j) -- (H2\k);
+    }
+}
+
+% Edges: hidden 2 -> output
+\foreach \k in {1,2,3} {
+    \foreach \l in {1,2} {
+        \draw[edge, draw=textmuted!40] (H2\k) -- (O\l);
+    }
+}
+
+% Layer labels
+\node[layer label, above=6pt] at (0, 0.65) {输入层};
+\node[layer label, above=6pt] at (3, 0.55) {隐藏层 1};
+\node[layer label, above=6pt] at (6, 0.65) {隐藏层 2};
+\node[layer label, above=6pt] at (9, -0.35) {输出层};
+
+% Annotations
+\node[font=\footnotesize, color=textmuted, below=3pt] at (1.5, -4.2) {$W^{(1)}, \mathbf{b}^{(1)}$};
+\node[font=\footnotesize, color=textmuted, below=3pt] at (4.5, -4.2) {$W^{(2)}, \mathbf{b}^{(2)}$};
+\node[font=\footnotesize, color=textmuted, below=3pt] at (7.5, -4.2) {$W^{(3)}, \mathbf{b}^{(3)}$};
+
+\end{tikzpicture}
+\caption{一个包含两个隐藏层的多层感知机（MLP）。每一层执行仿射变换加激活函数：$\mathbf{h}^{(\ell)} = f(W^{(\ell)} \mathbf{h}^{(\ell-1)} + \mathbf{b}^{(\ell)})$。}
+\label{fig:ch1:mlp}
+\end{figure}
+
+\begin{example}{线性层前向与反向传播}{ch1:ex:linear-layer}
+设一个线性层的输入为 $X \in \mathbb{R}^{2 \times 3}$，权重 $W \in \mathbb{R}^{3 \times 2}$，偏置 $\mathbf{b} \in \mathbb{R}^{2}$。
+
+前向传播：$Z = XW + \mathbf{b}$，输出 $Z \in \mathbb{R}^{2 \times 2}$。
+
+假设上游梯度 $\frac{\partial L}{\partial Z} \in \mathbb{R}^{2 \times 2}$ 已知，则：
+\begin{align*}
+\frac{\partial L}{\partial X} &= \frac{\partial L}{\partial Z} W^\top \in \mathbb{R}^{2 \times 3} \\
+\frac{\partial L}{\partial W} &= X^\top \frac{\partial L}{\partial Z} \in \mathbb{R}^{3 \times 2} \\
+\frac{\partial L}{\partial \mathbf{b}} &= \mathbf{1}^\top \frac{\partial L}{\partial Z} \in \mathbb{R}^{2} \quad \text{（沿 batch 维求和）}
+\end{align*}
+\end{example}
+
+% ============================================================
+\section{Activation Functions / \cn{激活函数}}
+\label{sec:ch1-activation}
+% ============================================================
+
+\begin{keypoint}
+没有非线性激活函数，神经网络无论多少层都只能做线性变换。额外的层可以被压缩为单个线性变换 $W_1 W_2 \mathbf{x} = W \mathbf{x}$。加上非线性之后，增加层数能显著提升表达能力——理论上可以逼近任意复杂的函数！
+\end{keypoint}
+
+\subsection{Sigmoid}
+
+\begin{definition}{Sigmoid 函数}{ch1:def:sigmoid}
+\vocabterm{Sigmoid}{Sigmoid 函数} $\sigma(x) \in (0, 1)$：
+\begin{equation}
+\label{eq:ch1:sigmoid}
+    \sigma(x) = \frac{1}{1 + e^{-x}}
+\end{equation}
+\end{definition}
+
+Sigmoid 的输出可以解释为概率，适合用于输出层。但\textbf{不推荐}用在隐藏层，原因有二：
+\begin{enumerate}
+    \item \textbf{梯度消失}：导数 $\sigma'(x) = \sigma(x)(1 - \sigma(x)) \leq 0.25$，在深层网络中梯度指数级衰减。
+    \item \textbf{非零中心}：输出始终为正，导致下游某一节点的梯度要么全正、要么全负（取决于上游梯度的符号），训练效率低。
+\end{enumerate}
+
+\subsection{Tanh}
+
+\begin{definition}{Tanh 函数}{ch1:def:tanh}
+$\tanh(x) \in (-1, 1)$：
+\begin{equation}
+\label{eq:ch1:tanh}
+    \tanh(x) = \frac{e^x - e^{-x}}{e^x + e^{-x}} = 2\sigma(2x) - 1
+\end{equation}
+\end{definition}
+
+导数在 $x=0$ 处达到峰值 1.0，但仍然可能消失，因为 $\tanh'(x) = 1 - \tanh^2(x) \in (0, 1]$——这些因子只会缩小梯度。
+
+\subsection{Softmax}
+
+\begin{definition}{Softmax 函数}{ch1:def:softmax}
+\vocabterm{Softmax}{Softmax 函数}将一个实数向量转化为概率分布：
+\begin{equation}
+\label{eq:ch1:softmax}
+    \text{softmax}(\mathbf{x})_i = \frac{e^{x_i}}{\sum_j e^{x_j}}
+\end{equation}
+带温度参数 $T$ 时：
+\begin{equation}
+\label{eq:ch1:softmax-temp}
+    \text{softmax}(\mathbf{x}/T)_i = \frac{e^{x_i/T}}{\sum_j e^{x_j/T}}
+\end{equation}
+\end{definition}
+
+\subsection{ReLU}
+
+\begin{definition}{ReLU 函数}{ch1:def:relu}
+\vocabterm{ReLU}{修正线性单元}（Rectified Linear Unit）$\in [0, \infty)$：
+\begin{equation}
+\label{eq:ch1:relu}
+    \operatorname{ReLU}(x) = \max(x, 0)
+\end{equation}
+\end{definition}
+
+ReLU 的导数在 $x > 0$ 时为 1，$x < 0$ 时为 0。
+
+\begin{warningbox}[\vocabterm{Dying ReLU}{死亡 ReLU}]
+如果某个神经元的预激活值对所有输入都永久为负，那么它的梯度永远为零，该神经元"死掉"了，再也无法更新。训练过程中，网络的一部分可能会逐渐死去。
+\end{warningbox}
+
+\subsection{Leaky ReLU}
+
+\begin{definition}{Leaky ReLU}{ch1:def:leaky-relu}
+\vocabterm{Leaky ReLU}{带泄漏的 ReLU} $\in (-\infty, \infty)$：
+\begin{equation}
+\label{eq:ch1:leaky-relu}
+    \text{LeakyReLU}(x) = \begin{cases} x & \text{if } x > 0 \\ \alpha x & \text{if } x \leq 0 \end{cases}
+\end{equation}
+其中 $\alpha$ 是一个小的正数（通常取 0.01）。这修复了死亡 ReLU 的问题——即使 $x < 0$，梯度也不为零。
+\end{definition}
+
+\subsection{Swish}
+
+\begin{definition}{Swish (SiLU) 函数}{ch1:def:swish}
+\vocabterm{Swish}{Swish 函数}（也称 SiLU）是一个平滑的、非单调的激活函数：
+\begin{equation}
+\label{eq:ch1:swish}
+    \text{Swish}(x) = x \cdot \sigma(x)
+\end{equation}
+\end{definition}
+
+\subsection{GLU 与 SwiGLU}
+
+\begin{definition}{GLU 与 SwiGLU}{ch1:def:swiglu}
+\vocabterm{GLU}{门控线性单元}（Gated Linear Unit）使用一个线性投影产生"内容"，另一个产生"门控"：
+\begin{equation}
+\label{eq:ch1:glu}
+    \text{GLU}(\mathbf{x}) = (\mathbf{x} W_1) \odot \sigma(\mathbf{x} W_2)
+\end{equation}
+\vocabterm{SwiGLU}{SwiGLU} 将 GLU 中的 sigmoid 替换为 Swish：
+\begin{equation}
+\label{eq:ch1:swiglu}
+    \text{SwiGLU}(\mathbf{x}) = (\mathbf{x} W_1) \odot \text{Swish}(\mathbf{x} W_2)
+\end{equation}
+其中 $\odot$ 表示逐元素相乘（Hadamard 积）。
+\end{definition}
+
+% ── 激活函数对比图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=14cm, height=8cm,
+    xlabel={$x$}, ylabel={$f(x)$},
+    xmin=-5, xmax=5, ymin=-2, ymax=5,
+    grid=major,
+    grid style={draw=borderwarm, thin},
+    axis lines=center,
+    every axis x label/.style={at={(ticklabel* cs:1.02)}, anchor=west},
+    every axis y label/.style={at={(ticklabel* cs:1.02)}, anchor=south},
+    legend style={at={(0.02,0.98)}, anchor=north west, font=\small,
+                  fill=bgcard, draw=borderwarm},
+    tick label style={font=\small, color=textmain},
+    axis line style={draw=textmain}
+]
+
+% Sigmoid — precomputed
+\addplot[thick, color=redprimary, domain=-5:5, samples=80]
+    {1/(1+exp(-x))};
+\addlegendentry{Sigmoid}
+
+% Tanh — precomputed
+\addplot[thick, color=defblue, domain=-5:5, samples=80]
+    {tanh(x)};
+\addlegendentry{Tanh}
+
+% ReLU
+\addplot[thick, color=thmgreen, domain=-5:0, samples=2] {0};
+\addplot[thick, color=thmgreen, domain=0:5, samples=2] {x};
+\addlegendentry{ReLU}
+
+% Swish/SiLU — precomputed
+\addplot[thick, color=vocabpurple, domain=-5:5, samples=80]
+    {x/(1+exp(-x))};
+\addlegendentry{Swish (SiLU)}
+
+% GELU approximate — precomputed (using sigmoid approximation)
+\addplot[thick, color=exorange, dashed, domain=-5:5, samples=80]
+    {x/(1+exp(-1.702*x))};
+\addlegendentry{GELU (approx)}
+
+\end{axis}
+\end{tikzpicture}
+\caption{常见激活函数对比。Sigmoid 和 Tanh 的输出有界且在两端饱和；ReLU 在 $x>0$ 时是恒等映射；Swish 是平滑的非单调函数，在 $x<0$ 时有一个轻微的"凹陷"。}
+\label{fig:ch1:activations}
+\end{figure}
+
+
+% ============================================================
+\section{Gradients / \cn{梯度}}
+\label{sec:ch1-gradients}
+% ============================================================
+
+\subsection{导数的含义 / Meaning of Derivatives}
+
+一个变量的导数告诉你：整个表达式对该变量的值有多\textbf{敏感}。如果 $\partial f / \partial x = 3$，那么将 $x$ 改变一个小量 $h$，$f(x)$ 会相应改变约 $3h$。
+
+\begin{equation}
+\label{eq:ch1:derivative}
+    \frac{df(x)}{dx} = \lim_{h \to 0} \frac{f(x+h) - f(x)}{h}
+\end{equation}
+
+\vocabterm{Gradient}{梯度} $\nabla f$ 是偏导数组成的向量——它指向函数增长最快的方向。
+
+\subsection{Jacobian 矩阵}
+
+\begin{definition}{Jacobian / 雅可比矩阵}{ch1:def:jacobian}
+给定一个有 $m$ 个输出和 $n$ 个输入的函数 $f: \mathbb{R}^n \to \mathbb{R}^m$，\vocabterm{Jacobian}{雅可比矩阵}是一个 $m \times n$ 的偏导数矩阵：
+\begin{equation}
+\label{eq:ch1:jacobian}
+    \frac{\partial f}{\partial \mathbf{x}} =
+    \begin{bmatrix}
+    \frac{\partial f_1}{\partial x_1} & \cdots & \frac{\partial f_1}{\partial x_n} \\
+    \vdots & \ddots & \vdots \\
+    \frac{\partial f_m}{\partial x_1} & \cdots & \frac{\partial f_m}{\partial x_n}
+    \end{bmatrix}
+\end{equation}
+\end{definition}
+
+\subsection{Hessian 矩阵}
+
+\begin{definition}{Hessian / 海森矩阵}{ch1:def:hessian}
+给定一个有 $n$ 个输入和标量输出的函数 $f: \mathbb{R}^n \to \mathbb{R}$，\vocabterm{Hessian}{海森矩阵}是一个 $n \times n$ 的二阶偏导矩阵，其中 $H_{ij} = \frac{\partial^2 f}{\partial x_i \partial x_j}$。
+\end{definition}
+
+\begin{remark}
+损失函数的 Hessian 告诉你 loss landscape 的\textbf{曲率}信息：特征值大的方向弯曲得厉害（loss 变化快），特征值小的方向弯曲得平缓（loss 变化慢）。
+\end{remark}
+
+\subsection{链式法则 / Chain Rule}
+
+\subsubsection{一个完整的神经网络梯度推导}
+
+考虑如下简单的神经网络设定：
+\begin{align*}
+    \mathbf{x} &\in \mathbb{R}^d \\
+    \mathbf{h} &= f(W\mathbf{x} + \mathbf{b}) \in \mathbb{R}^k, \quad W \in \mathbb{R}^{k \times d},\; \mathbf{b} \in \mathbb{R}^k \\
+    s &= \mathbf{u}^\top \mathbf{h} \in \mathbb{R}, \quad \mathbf{u} \in \mathbb{R}^k
+\end{align*}
+即：输入 $\mathbf{x}$ 经过一个线性变换加激活函数得到隐藏状态 $\mathbf{h}$，再通过一个线性投影得到标量输出 $s$。
+
+我们想计算 $\frac{\partial s}{\partial \mathbf{x}}$、$\frac{\partial s}{\partial W}$ 等梯度。利用链式法则，将多变量函数复合的梯度分解为 Jacobian 矩阵的乘积。
+
+\begin{theorem}{Chain Rule / 链式法则}{ch1:thm:chain-rule}
+对于单变量函数的复合，我们将导数相乘：
+\begin{equation}
+\label{eq:ch1:chain-scalar}
+    z = 3y, \quad y = x^2 \implies \frac{dz}{dx} = \frac{dz}{dy} \cdot \frac{dy}{dx} = 3 \cdot 2x = 6x
+\end{equation}
+对于多变量函数的复合，我们将 Jacobian 矩阵相乘：
+\begin{equation}
+\label{eq:ch1:chain-matrix}
+    \mathbf{h} = f(\mathbf{z}), \quad \mathbf{z} = W\mathbf{x} + \mathbf{b}
+    \implies
+    \frac{\partial \mathbf{h}}{\partial \mathbf{x}} = \frac{\partial \mathbf{h}}{\partial \mathbf{z}} \cdot \frac{\partial \mathbf{z}}{\partial \mathbf{x}}
+\end{equation}
+\end{theorem}
+
+\subsection{逐元素激活函数的 Jacobian}
+
+对于逐元素激活函数 $\mathbf{h} = f(\mathbf{z})$，其中 $\mathbf{h}, \mathbf{z} \in \mathbb{R}^n$：
+\begin{equation}
+\label{eq:ch1:elementwise-jacobian}
+    \left(\frac{\partial \mathbf{h}}{\partial \mathbf{z}}\right)_{ij}
+    = \frac{\partial h_i}{\partial z_j}
+    = \begin{cases} f'(z_i) & \text{if } i = j \\ 0 & \text{otherwise} \end{cases}
+\end{equation}
+
+因此 Jacobian 是一个\textbf{对角矩阵}：
+\begin{equation}
+\label{eq:ch1:diag-jacobian}
+    \frac{\partial \mathbf{h}}{\partial \mathbf{z}}
+    = \begin{bmatrix} f'(z_1) & & \\ & \ddots & \\ & & f'(z_n) \end{bmatrix}
+    = \operatorname{diag}(f'(\mathbf{z}))
+\end{equation}
+
+\begin{remark}
+翻译成人话：因为逐元素操作中，$h_i$ 只和 $z_i$ 有关、和 $z_j$ ($j \neq i$) 无关，所以 Jacobian 矩阵的非对角元素全是零。
+\end{remark}
+
+\subsection{常用 Jacobian 与导数 / Useful Jacobians and Derivatives}
+
+\begin{templatebox}[常用 Jacobian 速查表]
+\begin{align}
+    \frac{\partial}{\partial \mathbf{x}}(W\mathbf{x} + \mathbf{b}) &= W \label{eq:ch1:jac-linear} \\[0.3em]
+    \frac{\partial}{\partial \mathbf{b}}(W\mathbf{x} + \mathbf{b}) &= I \label{eq:ch1:jac-bias} \\[0.3em]
+    \frac{\partial}{\partial \mathbf{z}} f(\mathbf{z}) &= \operatorname{diag}(f'(\mathbf{z})) \label{eq:ch1:jac-act} \\[0.3em]
+    \frac{\partial}{\partial \mathbf{u}}(\mathbf{u}^\top \mathbf{h}) &= \mathbf{h}^\top \label{eq:ch1:jac-dot}
+\end{align}
+\end{templatebox}
+
+\begin{templatebox}[常用标量导数]
+\begin{align*}
+    \frac{d}{dx} \frac{1}{x} &= -\frac{1}{x^2} &
+    \frac{d}{dx} e^x &= e^x \\[0.4em]
+    \frac{d}{dx} \sigma(x) &= \sigma(x)(1 - \sigma(x)) &
+    \frac{d}{dx} \log x &= \frac{1}{x} \\[0.4em]
+    \frac{d}{dx} \tanh(x) &= 1 - \tanh^2(x)
+\end{align*}
+\end{templatebox}
+
+\subsection{Sigmoid 导数的推导}
+
+\begin{example}{Sigmoid 导数推导}{ch1:ex:sigmoid-deriv}
+\begin{align*}
+    \frac{d}{dx} \sigma(x)
+    &= \frac{d}{dx} (1 + e^{-x})^{-1} \\
+    &= (1 + e^{-x})^{-2} \cdot e^{-x} \quad \text{（链式法则）} \\
+    &= \frac{e^{-x}}{(1 + e^{-x})^2} \\
+    &= \frac{1}{1 + e^{-x}} \cdot \frac{e^{-x}}{1 + e^{-x}} \\
+    &= \sigma(x) \cdot (1 - \sigma(x))
+\end{align*}
+\end{example}
+
+\subsection{Swish 导数的推导}
+
+\begin{example}{Swish 导数推导}{ch1:ex:swish-deriv}
+\begin{align*}
+    \frac{\partial}{\partial x} \text{Swish}(x)
+    &= \frac{\partial}{\partial x} \bigl[x \cdot \sigma(x)\bigr] \\
+    &= \sigma(x) + x \cdot \sigma'(x) \quad \text{（乘积法则）} \\
+    &= \sigma(x) + x \cdot \sigma(x)(1 - \sigma(x)) \quad \text{（代入 sigmoid 导数）} \\
+    &= \sigma(x) + x\sigma(x) - x\sigma(x)^2 \\
+    &= \sigma(x) + \text{Swish}(x) \cdot (1 - \sigma(x))
+\end{align*}
+\end{example}
+
+\begin{example}{Sigmoid 导数的上界}{ch1:ex:sigmoid-bound}
+Sigmoid 的导数 $\sigma'(x) = \sigma(x)(1 - \sigma(x))$ 是两个介于 0 和 1 之间的数的乘积。利用 AM-GM 不等式：
+\[
+    \sigma(x)(1 - \sigma(x)) \leq \left(\frac{\sigma(x) + (1 - \sigma(x))}{2}\right)^2 = \frac{1}{4}
+\]
+等号在 $\sigma(x) = 0.5$ 即 $x = 0$ 时成立。这意味着每经过一个 sigmoid 层，梯度至少衰减为原来的 $1/4$。在 10 层网络中，梯度可能衰减为 $(1/4)^{10} \approx 10^{-6}$——这就是\textbf{梯度消失}问题。
+\end{example}
+
+\subsection{Softmax + 交叉熵损失的梯度}
+
+这是 LLM 中最重要的梯度之一。设 $\mathbf{z} \in \mathbb{R}^{\mathcal{V}}$ 为 logits，$\mathbf{p} \in \mathbb{R}^{\mathcal{V}}$ 为 softmax 后的概率，$t$ 为正确类别的索引。
+
+\textbf{交叉熵损失}：$L = -\log p_t$
+
+\textbf{损失对概率的梯度}：
+\begin{equation}
+\label{eq:ch1:ce-grad-p}
+    \frac{\partial L}{\partial p_i} =
+    \begin{cases}
+        -\dfrac{1}{p_t} & \text{if } i = t \\[0.5em]
+        0 & \text{otherwise}
+    \end{cases}
+\end{equation}
+
+通过链式法则，$\frac{\partial L}{\partial z_i} = \sum_j \frac{\partial L}{\partial p_j} \frac{\partial p_j}{\partial z_i}$。由于 $\frac{\partial L}{\partial p_i}$ 仅在 $i = t$ 时非零，大部分项消失：
+\begin{equation}
+\label{eq:ch1:ce-chain}
+    \frac{\partial L}{\partial z_i} = -\frac{1}{p_t} \cdot \frac{\partial p_t}{\partial z_i}
+\end{equation}
+
+\textbf{Softmax 的 Jacobian}：
+\begin{equation}
+\label{eq:ch1:softmax-jacobian}
+    \frac{\partial p_j}{\partial z_i} =
+    \begin{cases}
+        p_j(1 - p_j) & \text{if } i = j \\
+        -p_j p_i & \text{if } i \neq j
+    \end{cases}
+\end{equation}
+
+\textbf{合在一起}：
+\begin{itemize}
+    \item 对于正确类别 $(i = t)$：
+        $\frac{\partial L}{\partial z_t} = -\frac{1}{p_t} \cdot p_t(1 - p_t) = p_t - 1$
+    \item 对于其他类别 $(i \neq t)$：
+        $\frac{\partial L}{\partial z_i} = -\frac{1}{p_t} \cdot (-p_t p_i) = p_i$
+\end{itemize}
+
+\begin{keypoint}
+Softmax + 交叉熵的最终梯度极其简洁：
+\begin{equation}
+\label{eq:ch1:ce-final}
+    \frac{\partial L}{\partial \mathbf{z}} = \mathbf{p} - \operatorname{one\_hot}(t)
+\end{equation}
+正确类别的梯度为 $p_t - 1$（推动 logit 增大），其他类别的梯度为 $p_i$（推动 logit 减小）。
+\end{keypoint}
+
+
+% ============================================================
+\section{Backpropagation / \cn{反向传播}}
+\label{sec:ch1-backprop}
+% ============================================================
+
+\begin{definition}{Backpropagation / 反向传播}{ch1:def:backprop}
+\vocabterm{Backpropagation}{反向传播}可以理解为计算图中的"门"之间相互通信：通过梯度信号告诉彼此，它们希望自己的输出增大还是减小（以及强度如何），从而降低损失。反向传播的本质是\textbf{链式法则的反复应用}——将每个梯度分解为上游梯度（已经计算好的）和局部梯度。
+\end{definition}
+
+\subsection{计算图 / Computation Graph}
+
+神经网络的方程可以表示为一个\vocabterm{computation graph}{计算图}。图中哪些部分被视为"门"取决于方便性——通常选择那些局部梯度容易计算的子表达式。
+
+计算图中每个节点接收一个\textbf{上游梯度}（upstream gradient），传出一个\textbf{下游梯度}（downstream gradient）：
+\begin{equation}
+\label{eq:ch1:downstream}
+    \text{下游梯度} = \text{上游梯度} \times \text{局部梯度}
+\end{equation}
+
+% ── 计算图与反向传播示意图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node/.style={rectangle, rounded corners=4pt, draw=defblue, fill=lightblue,
+                 minimum width=40pt, minimum height=24pt, font=\small\bfseries},
+    var/.style={font=\small, color=textmain},
+    fwd/.style={-Stealth, thick, draw=defblue},
+    bwd/.style={-Stealth, thick, draw=redprimary, dashed},
+    grad label/.style={font=\scriptsize, color=redprimary, fill=bgmain, inner sep=1pt}
+]
+
+% Forward pass nodes
+\node[var] (x) at (0, 0) {$x$};
+\node[var] (w) at (0, -2) {$w$};
+\node[node] (mul) at (2.5, -1) {$\times$};
+\node[var] (b) at (2.5, -3) {$b$};
+\node[node] (add) at (5, -1.5) {$+$};
+\node[node] (act) at (7.5, -1.5) {$f(\cdot)$};
+\node[var] (y) at (10, -1.5) {$y$};
+\node[var] (L) at (12, -1.5) {$L$};
+
+% Forward arrows
+\draw[fwd] (x) -- (mul);
+\draw[fwd] (w) -- (mul);
+\draw[fwd] (mul) -- node[above, var] {$z_1 = wx$} (add);
+\draw[fwd] (b) -- (add);
+\draw[fwd] (add) -- node[above, var] {$z_2 = z_1\!+\!b$} (act);
+\draw[fwd] (act) -- node[above, var] {$y = f(z_2)$} (L);
+
+% Backward arrows
+\draw[bwd] (L) -- ++(0, 1.2) -| node[grad label, pos=0.25] {$\frac{\partial L}{\partial y}$} (act);
+\draw[bwd] (act.north) -- ++(0, 0.5) -| node[grad label, pos=0.25] {$\frac{\partial L}{\partial z_2} = \frac{\partial L}{\partial y} f'(z_2)$} (add);
+\draw[bwd] (add.south) -- ++(0, -0.7) -| node[grad label, pos=0.4, below] {$\frac{\partial L}{\partial b} = \frac{\partial L}{\partial z_2}$} (b);
+\draw[bwd] (add.north) -- ++(0, 0.5) -| node[grad label, pos=0.25] {$\frac{\partial L}{\partial z_1} = \frac{\partial L}{\partial z_2}$} (mul);
+\draw[bwd] (mul.north) -- ++(0, 0.5) -| node[grad label, pos=0.4, above] {$\frac{\partial L}{\partial x} = \frac{\partial L}{\partial z_1} \cdot w$} (x);
+\draw[bwd] (mul.south) -- ++(0, -0.5) -| node[grad label, pos=0.4, below] {$\frac{\partial L}{\partial w} = \frac{\partial L}{\partial z_1} \cdot x$} (w);
+
+% Labels
+\node[font=\small\bfseries, color=defblue] at (5, 1.5) {前向传播 $\longrightarrow$};
+\node[font=\small\bfseries, color=redprimary] at (5, -4.5) {$\longleftarrow$ 反向传播};
+
+\end{tikzpicture}
+\caption{计算图与反向传播。蓝色实线箭头表示前向传播方向，红色虚线箭头表示梯度回传方向。每个节点将上游梯度乘以局部梯度，得到下游梯度。}
+\label{fig:ch1:comp-graph}
+\end{figure}
+
+\subsection{梯度在分支处求和 / Gradients Sum at Branches}
+
+如果变量 $y$ 同时参与了 $a$ 和 $b$ 的计算，那么梯度需要\textbf{求和}：
+\begin{equation}
+\label{eq:ch1:branch-sum}
+    \frac{\partial f}{\partial y} = \frac{\partial f}{\partial a} \frac{\partial a}{\partial y} + \frac{\partial f}{\partial b} \frac{\partial b}{\partial y}
+\end{equation}
+
+\subsection{常见门的直觉 / Gate Intuitions}
+
+\begin{itemize}
+    \item $+$ 门：将上游梯度\textbf{分发}给每一个加数（不改变大小）
+    \item $\max$ 门：将上游梯度\textbf{路由}给值最大的那个输入（其余为零）
+    \item $\times$ 门：将前向传播中的系数\textbf{交换}——$\frac{\partial}{\partial x}(x \cdot y) = y$，$\frac{\partial}{\partial y}(x \cdot y) = x$
+\end{itemize}
+
+% ── TikZ 图：反向传播数值算例 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    gate/.style={circle, draw=defblue, thick, minimum size=0.9cm, font=\small\bfseries, fill=lightblue, text=defblue},
+    val/.style={font=\scriptsize, color=thmgreen},
+    grad/.style={font=\scriptsize, color=redprimary},
+    fwd/.style={-{Stealth[length=4pt]}, thick, color=defblue},
+    bwd/.style={-{Stealth[length=4pt]}, thick, color=redprimary, dashed},
+]
+
+% Input values
+\node[font=\scriptsize\bfseries, color=textmain] (x) at (0, 1.5) {$x = 2$};
+\node[font=\scriptsize\bfseries, color=textmain] (y) at (0, -0.5) {$y = 3$};
+\node[font=\scriptsize\bfseries, color=textmain] (z) at (0, -2.5) {$z = -1$};
+
+% Gate: add
+\node[gate] (add) at (3, 0.5) {$+$};
+% Gate: mul
+\node[gate] (mul) at (6, -1) {$\times$};
+% Output
+\node[font=\scriptsize\bfseries, color=textmain] (out) at (8.5, -1) {$f$};
+
+% Forward arrows
+\draw[fwd] (x) -- (add) node[midway, above, val] {};
+\draw[fwd] (y) -- (add) node[midway, below, val] {};
+\draw[fwd] (add) -- (mul) node[midway, above, val] {$q = 5$};
+\draw[fwd] (z) -- (mul) node[midway, below, val] {};
+\draw[fwd] (mul) -- (out) node[midway, above, val] {$f = -5$};
+
+% Forward value annotations (green)
+\node[val, above=1pt of add] {$q = x+y = 5$};
+\node[val, above=1pt of mul] {$f = q \times z = -5$};
+
+% Backward gradient annotations (red)
+\node[grad, below=12pt of out] {$\frac{\partial f}{\partial f} = 1$};
+\node[grad, below=14pt of mul] {$\frac{\partial f}{\partial q} = z = -1$};
+\node[grad, below right=2pt and -8pt of add] {$\frac{\partial f}{\partial z} = q = 5$};
+
+% Backward to inputs
+\node[grad, left=5pt of add, yshift=10pt] {$\frac{\partial f}{\partial x} = -1$};
+\node[grad, left=5pt of add, yshift=-10pt] {$\frac{\partial f}{\partial y} = -1$};
+
+% Backward arrows
+\draw[bwd] (out.south) -- ++(0,-0.4) -| (mul.south east);
+\draw[bwd] (mul.west) -- (add.east);
+\draw[bwd] (mul.south) -- ++(0,-0.3) -| ([xshift=5pt]z.east);
+\draw[bwd] (add.north west) -- ([xshift=5pt]x.east);
+\draw[bwd] (add.south west) -- ([xshift=5pt]y.east);
+
+% Legend
+\node[font=\tiny, color=thmgreen] at (8.5, -2.5) {绿色 = 前向值};
+\node[font=\tiny, color=redprimary] at (8.5, -3.0) {红色 = 梯度};
+
+\end{tikzpicture}
+\caption{反向传播数值算例：$f(x,y,z) = (x+y) \times z$，取 $x=2, y=3, z=-1$。前向传播得 $q=5, f=-5$；反向传播从 $\partial f/\partial f = 1$ 出发，$\times$ 门交换系数，$+$ 门分发梯度，最终 $\partial f/\partial x = \partial f/\partial y = -1$，$\partial f/\partial z = 5$。}
+\label{fig:ch1:backprop-numerical}
+\end{figure}
+
+\subsection{反向传播算法 / The Backprop Algorithm}
+
+\begin{enumerate}
+    \item 将输出梯度初始化为 1（即 $\partial L / \partial L = 1$）
+    \item 按\textbf{逆拓扑序}遍历节点：利用后继节点的梯度计算当前节点的梯度
+    \item 正确实现时，前向传播和反向传播的 big-$O$ 复杂度相同
+\end{enumerate}
+
+\subsection{自动微分 / Automatic Differentiation}
+
+\vocabterm{Automatic differentiation}{自动微分}：梯度计算可以从前向传播的符号表达式自动推导出来。每种节点类型需要知道两件事：(1) 如何计算自己的输出；(2) 给定关于输出的梯度，如何计算关于输入的梯度（局部梯度由程序员编写）。
+
+\subsection{手动梯度检查 / Manual Gradient Checking}
+
+对于每个参数 $x$，分别计算 $f(x-h)$ 和 $f(x+h)$，验证：
+\begin{equation}
+\label{eq:ch1:grad-check}
+    f'(x) \approx \frac{f(x+h) - f(x-h)}{2h}
+\end{equation}
+
+\begin{remark}
+使用中心差分（而非前向差分 $\frac{f(x+h)-f(x)}{h}$）的精度更高——误差是 $O(h^2)$ 而非 $O(h)$。
+\end{remark}
+
+\subsection{激活检查点 / Activation Checkpointing}
+
+在反向传播中需要用到中间激活值。因此神经网络通常在前向传播时存储所有中间激活。
+
+\begin{definition}{Activation Checkpointing / 激活检查点}{ch1:def:checkpointing}
+\vocabterm{Activation checkpointing}{激活检查点}（也叫梯度检查点）是一种以计算换内存的技术：只保存一部分激活值（"检查点"），需要其他激活值时从最近的检查点开始重新做一次部分前向传播。
+
+对于 $N$ 层的模型，分成 $K$ 个段：
+\begin{itemize}
+    \item 内存：从 $O(N)$ 降到 $O(K + N/K)$
+    \item 反向计算量：从 $O(N)$ 增到 $O(N + N(K-1)/K)$
+    \item 最优选择 $K = \sqrt{N}$：内存为 $O(\sqrt{N})$，反向计算量约 $O(2N)$
+\end{itemize}
+\end{definition}
+
+% ── 激活检查点示意图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    layer/.style={rectangle, rounded corners=3pt, minimum width=28pt,
+                  minimum height=20pt, font=\small, draw=defblue, fill=lightblue},
+    saved/.style={layer, draw=thmgreen, fill=lightgreen, very thick},
+    recompute/.style={layer, draw=exorange, fill=lightyellow, dashed},
+    arr/.style={-Stealth, thick}
+]
+
+% Standard backprop
+\node[font=\small\bfseries, color=textmain] at (-1.2, 0) {标准：};
+\foreach \i in {1,...,8} {
+    \node[saved] (s\i) at (\i*1.4, 0) {\i};
+}
+\foreach \i [evaluate=\i as \j using int(\i+1)] in {1,...,7} {
+    \draw[arr, draw=defblue!50] (s\i) -- (s\j);
+}
+\node[font=\scriptsize, color=textmuted, right=3pt] at (s8.east) {全部保存};
+
+% Checkpointed
+\node[font=\small\bfseries, color=textmain] at (-1.2, -1.8) {检查点：};
+\foreach \i in {1,4,7} {
+    \node[saved] (c\i) at (\i*1.4, -1.8) {\i};
+}
+\foreach \i in {2,3,5,6,8} {
+    \node[recompute] (c\i) at (\i*1.4, -1.8) {\i};
+}
+\foreach \i [evaluate=\i as \j using int(\i+1)] in {1,...,7} {
+    \draw[arr, draw=defblue!50] (c\i) -- (c\j);
+}
+\node[font=\scriptsize, color=textmuted, right=3pt] at (c8.east) {只保存 \textcolor{thmgreen}{绿色}};
+
+% Legend
+\node[saved, font=\scriptsize] at (3, -3.2) {};
+\node[font=\scriptsize, right=2pt] at (3.3, -3.2) {保存的激活};
+\node[recompute, font=\scriptsize] at (6, -3.2) {};
+\node[font=\scriptsize, right=2pt] at (6.3, -3.2) {需要时重新计算};
+
+\end{tikzpicture}
+\caption{激活检查点的工作原理。标准做法保存所有 8 层的激活值（内存 $O(N)$）；检查点策略只保存第 1、4、7 层的激活值，其余在反向传播时从最近的检查点重新计算（内存 $O(\sqrt{N})$，计算约 $2\times$）。}
+\label{fig:ch1:checkpointing}
+\end{figure}
+
+\subsection{为什么反向传播必须从标量开始}
+
+反向传播需要从一个标量开始，因为它为每个参数 $\theta$ 计算 $\partial L / \partial \theta$——这是每个参数一个数字的结构，只有当 $L$ 是标量时才有意义。
+
+在 PyTorch 中对一个标量调用 \texttt{.backward()} 时，隐式地将种子设为 $\partial L / \partial L = 1$。
+
+当我们有逐 token 的损失 $\ell_1, \ldots, \ell_N$ 并定义 $L = \frac{1}{N} \sum_i \ell_i$（均值规约）时，由导数的线性性：
+\begin{equation}
+\label{eq:ch1:mean-grad}
+    \frac{\partial L}{\partial \theta} = \frac{1}{N} \sum_{i=1}^N \frac{\partial \ell_i}{\partial \theta}
+\end{equation}
+即均值损失的梯度恰好等于各个损失梯度的均值。
+
+\begin{keypoint}
+上游梯度总是关于\textbf{激活值}的梯度，而关于\textbf{参数}的梯度用于更新后就"到此为止"——因为参数是计算图的叶节点。
+\begin{lstlisting}[language={}, basicstyle=\small\ttfamily, frame=none, numbers=none, xleftmargin=0em, backgroundcolor=\color{bgaccent}]
+loss
+  |  dL/dy2 (activation grad)
+  v
+Layer 2 --> dL/dW2 (param grad, stored)
+  |  dL/dy1 (activation grad)
+  v
+Layer 1 --> dL/dW1 (param grad, stored)
+  |  dL/dx  (activation grad, usually discarded)
+  v
+input
+\end{lstlisting}
+\end{keypoint}
+
+% ── 梯度下降直觉图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=11cm, height=8cm,
+    view={-30}{35},
+    xlabel={$w_1$}, ylabel={$w_2$}, zlabel={$L(w_1, w_2)$},
+    colormap={custom}{
+        color(0)=(lightblue)
+        color(0.5)=(bgaccent)
+        color(1)=(redprimary!30)
+    },
+    axis line style={draw=textmain},
+    tick label style={font=\small, color=textmain},
+    label style={font=\small},
+    mesh/ordering=y varies,
+    title={\small\bfseries 梯度下降在损失曲面上的轨迹}
+]
+
+% Loss surface
+\addplot3[surf, opacity=0.6, samples=25, domain=-3:3, y domain=-3:3, shader=interp]
+    {0.5*x^2 + 2*y^2};
+
+% Gradient descent path (precomputed points on 0.5x^2 + 2y^2)
+% Starting from (2.5, 2.5), lr=0.15
+% Step 1: grad = (2.5, 10), new = (2.5-0.375, 2.5-1.5) = (2.125, 1.0)
+% Step 2: grad = (2.125, 4.0), new = (2.125-0.319, 1.0-0.6) = (1.806, 0.4)
+% Step 3: grad = (1.806, 1.6), new = (1.806-0.271, 0.4-0.24) = (1.535, 0.16)
+% Step 4: (1.304, 0.064), Step 5: (1.109, 0.026)
+\addplot3[thick, color=redprimary, mark=*, mark size=2pt,
+          mark options={fill=redprimary}]
+    coordinates {
+        (2.5, 2.5, 15.625)
+        (2.125, 1.0, 4.257)
+        (1.806, 0.4, 1.951)
+        (1.535, 0.16, 1.23)
+        (1.304, 0.064, 0.858)
+        (1.109, 0.026, 0.616)
+    };
+
+\end{axis}
+\end{tikzpicture}
+\caption{梯度下降在一个二维损失曲面上的轨迹。每一步沿着负梯度方向移动，逐渐趋向损失的最小值。注意在曲率大的方向（$w_2$ 方向）上收敛更快。}
+\label{fig:ch1:gradient-descent}
+\end{figure}
+
+\begin{exercise}{计算图上的反向传播}{ch1:exer:backprop-practice}
+对下面的函数构建计算图并执行反向传播（提示：直接对 $x$ 求导会极其复杂，但根本不需要！只要在前向传播中设置多个中间变量，每个中间变量的局部梯度都是简单表达式）：
+\[
+    f(x, y) = \frac{x + \sigma(y)}{\sigma(x) + (x + y)^2}
+\]
+\end{exercise}
+
+\begin{solution}
+设中间变量：
+\begin{align*}
+    a &= \sigma(y), \quad b = x + a, \quad c = \sigma(x), \quad d = x + y, \quad e = d^2, \\
+    g &= c + e, \quad f = b / g
+\end{align*}
+反向传播从 $\partial f / \partial f = 1$ 开始，逐层计算局部梯度：
+\begin{itemize}
+    \item $\partial f / \partial b = 1/g$，$\partial f / \partial g = -b/g^2$
+    \item $\partial g / \partial c = 1$，$\partial g / \partial e = 1$
+    \item $\partial e / \partial d = 2d$
+    \item $\partial c / \partial x = \sigma(x)(1 - \sigma(x))$，$\partial a / \partial y = \sigma(y)(1 - \sigma(y))$
+\end{itemize}
+然后利用链式法则将上游梯度和局部梯度相乘即可。关键在于：我们不需要化简整个导数表达式，只需要一步步通过计算图传递。
+\end{solution}
+
+
+% ============================================================
+\section{Optimizers / \cn{优化器}}
+\label{sec:ch1-optimizers}
+% ============================================================
+
+\begin{definition}{Optimizer / 优化器}{ch1:def:optimizer}
+\vocabterm{Optimizer}{优化器}决定参数更新的\textbf{方向}和\textbf{幅度}。
+\end{definition}
+
+\subsection{Vanilla SGD}
+
+最简单的更新规则——随机梯度下降（SGD）：
+\begin{equation}
+\label{eq:ch1:sgd}
+    \theta \leftarrow \theta - \eta g_t
+\end{equation}
+其中 $\eta$ 是学习率，$g_t$ 是当前步的梯度。
+
+\subsection{Adam 优化器}
+
+\begin{definition}{Adam Optimizer / Adam 优化器}{ch1:def:adam}
+\vocabterm{Adam}{Adam 优化器}为每个参数张量维护以下状态：
+\begin{enumerate}
+    \item 参数本身 ($\theta$)
+    \item 梯度 ($g$)
+    \item 一阶矩/动量（momentum）
+    \item 二阶矩/方差
+\end{enumerate}
+
+更新公式：
+\begin{equation}
+\label{eq:ch1:adam}
+    \theta \leftarrow \theta - \eta \frac{\hat{m}}{\sqrt{\hat{v}} + \epsilon}
+\end{equation}
+\end{definition}
+
+\textbf{一阶矩} $m$ 是梯度的指数移动平均（running mean）：
+\begin{equation}
+\label{eq:ch1:adam-m}
+    m \leftarrow \beta_1 m + (1 - \beta_1) g
+\end{equation}
+效果：如果梯度一直朝同一方向指，就更自信地朝那个方向走——随时间积累速度，帮助你穿过噪声梯度。
+
+\textbf{二阶矩} $v$ 是梯度平方的指数移动平均：
+\begin{equation}
+\label{eq:ch1:adam-v}
+    v \leftarrow \beta_2 v + (1 - \beta_2) g^2
+\end{equation}
+效果：不同权重实际上有了不同的学习率——梯度持续很大的权重会获得更小的步长。本质上是将梯度归一化到相同的尺度。
+
+\textbf{偏差校正}：校正训练早期由于 $m_0 = v_0 = 0$ 导致的估计偏低（时间步 $t$ 从 1 开始）：
+\begin{equation}
+\label{eq:ch1:adam-correction}
+    \hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \quad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}
+\end{equation}
+
+超参数 $\beta_1$ 和 $\beta_2$ 控制矩估计的更新速度。$m$ 和 $v$ 都初始化为 0。因此\textbf{每个参数的内存开销约为参数大小的 4 倍}（参数 + 梯度 + 一阶矩 + 二阶矩）。
+
+% ── Adam优化器动量示意图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    >=Stealth,
+    grad arrow/.style={->, thick, draw=textmuted},
+    momentum arrow/.style={->, very thick, draw=redprimary},
+    update arrow/.style={->, ultra thick, draw=thmgreen},
+    point/.style={circle, fill=defblue, minimum size=5pt, inner sep=0pt}
+]
+
+% Title
+\node[font=\bfseries, color=textmain] at (5, 4.5) {Adam 动量效果示意};
+
+% Noisy gradient vectors (past steps)
+\node[point] (p) at (1, 2) {};
+\draw[grad arrow, draw=textmuted!50] (p) -- ++(0.8, 1.5) node[right, font=\scriptsize] {$g_1$};
+\draw[grad arrow, draw=textmuted!50] (p) -- ++(1.2, 0.3) node[right, font=\scriptsize] {$g_2$};
+\draw[grad arrow, draw=textmuted!50] (p) -- ++(0.5, 1.8) node[above, font=\scriptsize] {$g_3$};
+\draw[grad arrow, draw=textmuted!50] (p) -- ++(1.5, 0.8) node[right, font=\scriptsize] {$g_4$};
+\draw[grad arrow] (p) -- ++(0.3, 1.1) node[left, font=\scriptsize] {$g_5$};
+
+% Momentum vector (average direction)
+\draw[momentum arrow] (p) -- ++(1.0, 1.2)
+    node[right, font=\small\bfseries, color=redprimary] {$\hat{m}$（动量方向）};
+
+% Second moment visualization
+\node[font=\small, color=textmain, text width=5cm, align=left] at (7, 3.5) {
+    \textbf{一阶矩 $\hat{m}$：}\\
+    平滑过的平均方向，\\
+    过滤掉噪声，积累速度
+};
+\node[font=\small, color=textmain, text width=5cm, align=left] at (7, 1.5) {
+    \textbf{二阶矩 $\hat{v}$：}\\
+    衡量每个维度的波动大小，\\
+    波动大 $\to$ 步长小，\\
+    波动小 $\to$ 步长大
+};
+
+% Diagram of per-dimension scaling
+\draw[thick, draw=borderwarm] (5.5, -0.5) rectangle (10, 0.5);
+\node[font=\small, color=defblue, text width=4.5cm, align=center] at (7.75, 0) {
+    $\dfrac{\hat{m}}{\sqrt{\hat{v}} + \epsilon}$ = 自适应步长
+};
+
+\end{tikzpicture}
+\caption{Adam 优化器的核心思想。一阶矩 $\hat{m}$ 平滑了噪声梯度，给出稳定的更新方向；二阶矩 $\hat{v}$ 为每个参数维度提供自适应的步长缩放。}
+\label{fig:ch1:adam}
+\end{figure}
+
+\subsection{AdamW}
+
+\begin{definition}{AdamW 优化器}{ch1:def:adamw}
+\vocabterm{AdamW}{AdamW} 在 Adam 的基础上增加了\vocabterm{weight decay}{权重衰减}——将参数朝零方向衰减：
+\begin{equation}
+\label{eq:ch1:adamw}
+    \theta \leftarrow \theta - \eta \frac{\hat{m}}{\sqrt{\hat{v}} + \epsilon} - \eta \lambda \theta
+\end{equation}
+其中 $\lambda$ 是权重衰减系数。
+\end{definition}
+
+\begin{remark}
+实践中，通常对偏置项和 LayerNorm 参数\textbf{不施加}权重衰减。代码中通过创建不同的参数组来实现：
+\begin{lstlisting}
+torch.optim.AdamW([
+    {'params': decay_params, 'weight_decay': 0.01},
+    {'params': no_decay_params, 'weight_decay': 0.0},
+])
+\end{lstlisting}
+\end{remark}
+
+\begin{remark}
+区分学习率调度器与优化器的规则：
+\begin{itemize}
+    \item 只依赖时间步 $t$ $\to$ 大概率是学习率调度器
+    \item 需要每个参数的历史信息 $\to$ 优化器
+\end{itemize}
+\end{remark}
+
+\subsection{AdamW 完整实现}
+
+下面是 AdamW 的 PyTorch 风格实现。注意实践中最好在 Adam 更新之前先应用权重衰减，因为权重衰减依赖于当前参数值：
+
+\begin{lstlisting}[caption={AdamW 优化器实现}]
+class AdamW(torch.optim.Optimizer):
+    def __init__(self, params, lr, betas, eps, weight_decay):
+        if lr < 0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+        if not 0 < betas[0] < 1 or not 0 < betas[1] < 1:
+            raise ValueError(f"Invalid beta values: {betas}")
+        defaults = {"lr": lr, "betas": betas,
+                    "eps": eps, "weight_decay": weight_decay}
+        super().__init__(params, defaults)
+
+    def step(self):
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            weight_decay = group["weight_decay"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                state = self.state[p]
+
+                # State initialization
+                t = state.get("t", 0)
+                m = state.get("m", torch.zeros_like(p.data))
+                v = state.get("v", torch.zeros_like(p.data))
+
+                # Weight decay (before Adam update)
+                p.data -= lr * weight_decay * p.data
+
+                # Adam update
+                grad = p.grad.data
+                m = beta1 * m + (1 - beta1) * grad
+                v = beta2 * v + (1 - beta2) * grad**2
+                m_hat = m / (1 - beta1 ** (t + 1))
+                v_hat = v / (1 - beta2 ** (t + 1))
+                p.data -= lr * m_hat / (v_hat.sqrt() + eps)
+
+                # Update optimizer state
+                state["t"] = t + 1
+                state["m"] = m
+                state["v"] = v
+\end{lstlisting}
+
+\subsection{梯度裁剪 / Gradient Clipping}
+
+\begin{definition}{Gradient Clipping / 梯度裁剪}{ch1:def:grad-clip}
+\vocabterm{Gradient clipping}{梯度裁剪}限制梯度范数的大小：
+\begin{enumerate}
+    \item 计算所有参数梯度的全局范数（global norm）
+    \item 如果超过设定的最大值，将所有参数的梯度按同一比例缩小，使得全局范数等于最大值
+\end{enumerate}
+\end{definition}
+
+\begin{remark}
+梯度裁剪不改变梯度的方向，只限制步长。它的作用是防止任何一个单独的步骤造成灾难性的大幅更新。可以类比为汽车的限速器——不管路况多好，速度不能超过上限。
+\end{remark}
+
+\begin{example}{梯度裁剪的计算}{ch1:ex:grad-clip}
+假设模型有两组参数的梯度分别为 $g_1 = [3, 4]$ 和 $g_2 = [0, 0]$，最大范数设为 $\text{max\_norm} = 2.5$。
+
+全局范数：$\|g\|_{\text{global}} = \sqrt{3^2 + 4^2 + 0^2 + 0^2} = 5.0$
+
+因为 $5.0 > 2.5$，需要缩放。缩放系数 $= 2.5 / 5.0 = 0.5$。
+
+裁剪后：$g_1' = [1.5, 2.0]$，$g_2' = [0, 0]$。方向不变，大小减半。
+\end{example}
+
+% ── SGD vs Adam 对比图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=6.5cm, height=6.5cm,
+    xlabel={$w_1$}, ylabel={$w_2$},
+    xmin=-3, xmax=3, ymin=-3, ymax=3,
+    axis equal,
+    axis lines=center,
+    title={\small\bfseries SGD：之字形振荡},
+    tick label style={font=\small},
+    axis line style={draw=textmain}
+]
+% Elliptical contours
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=0.5, y radius=0.15];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=1.0, y radius=0.30];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=1.5, y radius=0.45];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=2.0, y radius=0.60];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=2.5, y radius=0.75];
+% SGD path (zigzag)
+\addplot[thick, color=redprimary, mark=*, mark size=1.5pt,
+         mark options={fill=redprimary}]
+    coordinates {
+        (2.5, 2.0) (2.3, -1.5) (2.1, 1.2) (1.9, -0.9)
+        (1.7, 0.7) (1.5, -0.5) (1.3, 0.35) (1.1, -0.2)
+        (0.9, 0.12) (0.7, -0.07)
+    };
+\end{axis}
+\end{tikzpicture}
+\hfill
+\begin{tikzpicture}
+\begin{axis}[
+    width=6.5cm, height=6.5cm,
+    xlabel={$w_1$}, ylabel={$w_2$},
+    xmin=-3, xmax=3, ymin=-3, ymax=3,
+    axis equal,
+    axis lines=center,
+    title={\small\bfseries Adam：自适应平滑路径},
+    tick label style={font=\small},
+    axis line style={draw=textmain}
+]
+% Same contours
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=0.5, y radius=0.15];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=1.0, y radius=0.30];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=1.5, y radius=0.45];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=2.0, y radius=0.60];
+\draw[thin, borderwarm] (axis cs:0,0) ellipse [x radius=2.5, y radius=0.75];
+% Adam path (smooth)
+\addplot[thick, color=thmgreen, mark=*, mark size=1.5pt,
+         mark options={fill=thmgreen}]
+    coordinates {
+        (2.5, 2.0) (2.0, 1.1) (1.5, 0.5) (1.0, 0.2)
+        (0.6, 0.08) (0.3, 0.02) (0.1, 0.005)
+    };
+\end{axis}
+\end{tikzpicture}
+\caption{SGD 与 Adam 在各向异性（椭圆形）损失曲面上的优化路径对比。SGD 在短轴方向反复振荡，沿长轴缓慢前进；Adam 通过自适应缩放，在各方向上均匀推进，收敛更快。}
+\label{fig:ch1:sgd-vs-adam}
+\end{figure}
+
+
+% ============================================================
+\section{Learning Rate / \cn{学习率}}
+\label{sec:ch1-lr}
+% ============================================================
+
+\subsection{学习率预热 / Warmup}
+
+\begin{definition}{Learning Rate Warmup / 学习率预热}{ch1:def:warmup}
+\vocabterm{Warmup}{学习率预热}是指在训练开始时使用较小的学习率，然后逐渐增大到目标学习率。预热减少了早期训练样本的\vocabterm{primacy effect}{首因效应}——即模型对最初看到的数据过度拟合的倾向。
+\end{definition}
+
+\begin{remark}
+为什么需要预热？Adam 优化器的二阶矩估计在训练初期严重不准（因为 $v_0 = 0$，样本太少）。如果此时就使用完整的学习率，可能产生过大的更新步长，把模型推到一个不好的区域。预热给了二阶矩估计一些时间来"热身"，建立可靠的统计量。
+\end{remark}
+
+% ── 学习率调度图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=13cm, height=6cm,
+    xlabel={训练步数 (Training Step)},
+    ylabel={学习率 $\eta$},
+    xmin=0, xmax=10000, ymin=0, ymax=0.0012,
+    grid=major,
+    grid style={draw=borderwarm, thin},
+    axis lines=left,
+    every axis x label/.style={at={(ticklabel* cs:1.0)}, anchor=west},
+    every axis y label/.style={at={(ticklabel* cs:1.0)}, anchor=south},
+    tick label style={font=\small, color=textmain},
+    axis line style={draw=textmain},
+    legend style={at={(0.6,0.95)}, anchor=north west, font=\small,
+                  fill=bgcard, draw=borderwarm}
+]
+
+% Warmup phase (linear, 0 to 1000 steps)
+\addplot[thick, color=redprimary, domain=0:1000, samples=50]
+    {0.001 * x / 1000};
+
+% Cosine decay phase (1000 to 10000 steps)
+\addplot[thick, color=redprimary, domain=1000:10000, samples=100]
+    {0.001 * 0.5 * (1 + cos(deg(3.14159265 * (x - 1000) / 9000)))};
+
+% Annotations
+\draw[dashed, color=textmuted] (axis cs:1000,0) -- (axis cs:1000,0.001);
+\node[font=\small, color=textmuted] at (axis cs:500, 0.00085) {预热阶段};
+\node[font=\small, color=textmuted] at (axis cs:5500, 0.00085) {余弦衰减阶段};
+\draw[Stealth-, color=textmuted, thick] (axis cs:1000, 0.00075) -- (axis cs:1500, 0.00075)
+    node[right, font=\scriptsize] {warmup 结束};
+
+\end{axis}
+\end{tikzpicture}
+\caption{带预热的余弦学习率调度（cosine schedule with warmup）。前 1000 步线性增大学习率，之后按余弦函数衰减至零。这是 LLM 预训练中最常用的调度方案。}
+\label{fig:ch1:lr-schedule}
+\end{figure}
+
+
+\begin{exercise}{设计学习率调度}{ch1:exer:lr-schedule}
+假设你要训练一个模型 100,000 步，计划使用 2,000 步的线性预热和余弦衰减。写出学习率 $\eta_t$ 关于步数 $t$ 的分段函数（峰值学习率为 $\eta_{\max}$，最终衰减至 $\eta_{\min} = 0$）。
+\end{exercise}
+
+\begin{solution}
+\[
+    \eta_t =
+    \begin{cases}
+        \eta_{\max} \cdot \dfrac{t}{T_w} & \text{if } t \leq T_w = 2000 \quad \text{（线性预热阶段）} \\[1em]
+        \eta_{\max} \cdot \dfrac{1}{2}\left(1 + \cos\!\left(\pi \cdot \dfrac{t - T_w}{T - T_w}\right)\right) & \text{if } t > T_w \quad \text{（余弦衰减阶段）}
+    \end{cases}
+\]
+其中 $T = 100{,}000$ 是总步数，$T_w = 2{,}000$ 是预热步数。
+\end{solution}
+
+\begin{exercise}{Adam 偏差校正的直觉}{ch1:exer:adam-bias}
+假设 $\beta_1 = 0.9$，$m_0 = 0$，且前 5 步的梯度恒为 $g = 1.0$。
+
+\begin{enumerate}
+    \item 计算 $m_1, m_2, \ldots, m_5$（未校正的一阶矩）。
+    \item 计算 $\hat{m}_1, \hat{m}_2, \ldots, \hat{m}_5$（校正后的一阶矩）。
+    \item 解释为什么偏差校正在训练初期很重要，后期影响很小。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+递推 $m_t = 0.9 m_{t-1} + 0.1 \cdot 1.0$：
+
+\begin{center}
+\begin{tabular}{@{}cccc@{}}
+\toprule
+$t$ & $m_t$ & $1 - \beta_1^t$ & $\hat{m}_t = m_t / (1 - \beta_1^t)$ \\
+\midrule
+1 & 0.100 & 0.100 & 1.000 \\
+2 & 0.190 & 0.190 & 1.000 \\
+3 & 0.271 & 0.271 & 1.000 \\
+4 & 0.344 & 0.344 & 1.000 \\
+5 & 0.410 & 0.410 & 1.000 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+当梯度恒定时，校正后的 $\hat{m}_t$ 总是等于真实梯度。没有校正的话，$m_1 = 0.1$ 严重低估了真实梯度 $1.0$。随着 $t$ 增大，$\beta_1^t \to 0$，校正因子 $1/(1 - \beta_1^t) \to 1$，校正效果自然消失。
+\end{solution}
+
+% ============================================================
+% 章末总结
+% ============================================================
+\begin{examtip}[本章小结]
+\begin{enumerate}
+    \item \textbf{MLP} 是最基本的神经网络结构，每一层执行仿射变换 + 激活函数。批处理通过矩阵乘法并行计算。
+    \item \textbf{激活函数}提供非线性，使网络能逼近复杂函数。现代 LLM 常用 SwiGLU。
+    \item \textbf{梯度}衡量函数对参数的敏感度。Jacobian 是多输出对多输入的导数矩阵。逐元素激活的 Jacobian 是对角阵。
+    \item \textbf{反向传播}通过链式法则在计算图上高效计算所有参数的梯度。激活检查点以 $O(\sqrt{N})$ 内存换取约 2 倍计算。
+    \item \textbf{Adam/AdamW} 通过一阶矩（动量）和二阶矩（自适应步长）大幅优于 SGD。每参数内存开销约 4 倍。
+    \item \textbf{学习率预热}防止训练初期因二阶矩估计不准导致的过大步长。
+\end{enumerate}
+\end{examtip}

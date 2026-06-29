@@ -1,0 +1,1030 @@
+% ============================================================
+% 第8章 GPU硬件与数值精度 / GPUs and Numerical Precision
+% Source: Notion notes (GPUs + Precision sections) + CS336 ch29
+% ============================================================
+
+\chapter{GPUs and Numerical Precision / \cn{GPU硬件与数值精度}}
+\label{ch8:main}
+
+\begin{examtip}[本章知识要点]
+本章覆盖大语言模型训练和推理的两个硬件基础：GPU 的内存层次结构，以及数值精度的选择与优化。
+\begin{itemize}
+  \item \textbf{GPU 内存层次}：HBM（高带宽显存）vs SRAM（片上缓存），容量与带宽的巨大差异
+  \item \textbf{瓶颈分析}：Compute-bound vs Memory-bound，Roofline 模型
+  \item \textbf{浮点格式}：FP32、FP16、BF16 的位布局与表示范围
+  \item \textbf{混合精度训练}：Master weights + BF16 forward/backward 的工作流程
+  \item \textbf{Loss Scaling}：解决 FP16 梯度下溢的技巧
+  \item \textbf{量化}：INT8/INT4 推理加速，PTQ vs QAT
+\end{itemize}
+\end{examtip}
+
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch8:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+High Bandwidth Memory (HBM) & 高带宽显存 & GPU 主存，容量大但相对慢 \\
+Static RAM (SRAM) & 静态随机存取存储器 & GPU 片上缓存，极快但容量小 \\
+Compute-bound & 计算瓶颈 & 算力先耗尽，带宽有余 \\
+Memory-bound & 内存瓶颈 & 带宽先耗尽，算力闲置 \\
+Arithmetic Intensity & 算术强度 & FLOPs 与字节访问量之比 \\
+Roofline Model & 天花板模型 & 分析操作瓶颈的可视化工具 \\
+Kernel Fusion & 算子融合 & 将多个操作合并为一次 GPU 调用 \\
+Floating Point & 浮点数 & 用科学计数法表示实数的格式 \\
+Mixed Precision & 混合精度 & 不同操作使用不同精度 \\
+Loss Scaling & 损失缩放 & 放大损失以防止梯度下溢 \\
+Quantization & 量化 & 将高精度值映射到低精度表示 \\
+Post-Training Quantization (PTQ) & 训练后量化 & 训练完成后对模型量化 \\
+Quantization-Aware Training (QAT) & 量化感知训练 & 训练中模拟量化效果 \\
+Streaming Multiprocessor (SM) & 流式多处理器 & GPU 的基本计算单元 \\
+Tensor Core & 张量核心 & 专用矩阵乘法硬件单元 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{GPU Memory Hierarchy / \cn{GPU 内存层次}}
+\label{ch8:sec:gpu-memory}
+% ============================================================
+
+要理解 LLM 训练和推理的性能优化，首先必须理解 GPU 的内存层次结构。GPU 的存储层次与 CPU 类似，但差异极为悬殊。
+
+\subsection{HBM vs SRAM / \cn{高带宽显存与片上缓存}}
+
+现代 GPU（如 NVIDIA A100）有两层主要存储：
+
+\begin{definition}{GPU 内存层次 / GPU Memory Hierarchy}{ch8:def:memory-hierarchy}
+\begin{itemize}
+  \item \vocabterm{HBM}{高带宽显存}（High Bandwidth Memory）：GPU 的主存。NVIDIA A100 提供 40\,GB 或 80\,GB 的 HBM2e，带宽约 2\,TB/s。这是模型参数、激活值、优化器状态存储的地方。
+  \item \vocabterm{SRAM}{片上缓存}（Static RAM）：位于 GPU 芯片内部的小型高速缓存。A100 上总共约 20\,MB（分散在 108 个 SM 中，每个 SM 约 192\,KB shared memory），带宽约 19\,TB/s。
+\end{itemize}
+\end{definition}
+
+关键的数字对比：SRAM 的带宽约是 HBM 的 \textbf{10 倍}，但容量仅为 HBM 的 \textbf{四千分之一}。这个巨大的不对称性是理解所有 GPU 优化的基础。
+
+\begin{remark}
+类比：HBM 像是一个巨大的仓库（80\,GB），进出货速度尚可（2\,TB/s）。SRAM 像是工作台上的小托盘（20\,MB），拿取东西极快（19\,TB/s），但空间极为有限。所有计算都在"托盘"上完成——数据必须先从"仓库"搬到"托盘"，计算完再搬回去。
+\end{remark}
+
+% ── GPU 内存层次图（TikZ 图1） ──
+\begin{center}
+\begin{tikzpicture}[font=\small, >=Stealth]
+  % HBM — large rectangle
+  \fill[lightblue, rounded corners=6pt] (0, 0) rectangle (12, 2.8);
+  \draw[defblue, thick, rounded corners=6pt] (0, 0) rectangle (12, 2.8);
+  \node[font=\large\bfseries, color=defblue] at (6, 2.2) {HBM（高带宽显存）};
+  \node[font=\normalsize, color=textbody] at (6, 1.5) {容量：40\,GB / 80\,GB（A100）};
+  \node[font=\normalsize, color=textbody] at (6, 0.8) {带宽：$\sim$\,2\,TB/s};
+  \node[font=\small\itshape, color=textmuted] at (6, 0.2) {存储：参数、激活值、优化器状态、梯度};
+
+  % SRAM — small rectangle above
+  \fill[bgaccent, rounded corners=4pt] (3.5, 4.2) rectangle (8.5, 6.6);
+  \draw[exorange, thick, rounded corners=4pt] (3.5, 4.2) rectangle (8.5, 6.6);
+  \node[font=\large\bfseries, color=exorange] at (6, 6.0) {SRAM（片上缓存）};
+  \node[font=\normalsize, color=textbody] at (6, 5.3) {容量：$\sim$\,20\,MB（A100）};
+  \node[font=\normalsize, color=textbody] at (6, 4.6) {带宽：$\sim$\,19\,TB/s};
+
+  % Compute unit inside SRAM
+  \fill[lightgreen, rounded corners=3pt] (4.2, 7.2) rectangle (7.8, 8.4);
+  \draw[thmgreen, thick, rounded corners=3pt] (4.2, 7.2) rectangle (7.8, 8.4);
+  \node[font=\bfseries, color=thmgreen] at (6, 7.8) {Tensor Core 计算单元};
+
+  % Arrows
+  \draw[thick, {Stealth[length=6pt]}-{Stealth[length=6pt]}, color=defblue]
+    (6, 2.8) -- node[right, font=\footnotesize, color=textbody, xshift=2pt] {数据搬运（瓶颈所在）} (6, 4.2);
+  \draw[thick, {Stealth[length=6pt]}-{Stealth[length=6pt]}, color=thmgreen]
+    (6, 6.6) -- node[right, font=\footnotesize, color=textbody, xshift=2pt] {极快} (6, 7.2);
+
+  % Capacity comparison
+  \node[font=\scriptsize, color=redprimary, align=center] at (11, 4.8)
+    {容量差距\\$\times 4000$};
+  \node[font=\scriptsize, color=thmgreen, align=center] at (1.2, 4.8)
+    {带宽差距\\$\times 10$};
+\end{tikzpicture}
+\end{center}
+
+\subsection{Streaming Multiprocessors / \cn{流式多处理器}}
+
+GPU 的计算由多个 \vocabterm{Streaming Multiprocessor}{流式多处理器}（SM）并行执行。A100 拥有 108 个 SM，每个 SM 包含：
+
+\begin{itemize}
+  \item 64 个 FP32 CUDA Core（通用浮点计算）
+  \item 4 个 \vocabterm{Tensor Core}{张量核心}（专用矩阵乘法加速，支持 FP16/BF16/TF32/INT8）
+  \item 192\,KB 的 Shared Memory（可配置的 SRAM）
+  \item 寄存器文件（每个线程私有的最快存储）
+\end{itemize}
+
+\begin{keypoint}
+Tensor Core 是 LLM 训练和推理的性能关键。它在一个时钟周期内完成一个 $4 \times 4$ 矩阵乘加运算（$D = A \times B + C$），比用普通 CUDA Core 逐元素计算快一个数量级。但 Tensor Core \textbf{只加速矩阵乘法}，不加速逐元素操作（如 LayerNorm、激活函数）。
+\end{keypoint}
+
+\subsection{GPU 型号对比}
+
+不同代 GPU 的关键参数：
+
+\begin{center}
+\begin{tabularx}{\textwidth}{l C{2.2cm} C{2.2cm} C{2.5cm} C{2.5cm}}
+\toprule
+\tblhdr{GPU} & \tblhdr{HBM 容量} & \tblhdr{HBM 带宽} & \tblhdr{BF16 峰值算力} & \tblhdr{SRAM 总量} \\
+\midrule
+A100 (80GB) & 80\,GB & 2.0\,TB/s & 312\,TFLOPS & $\sim$\,20\,MB \\
+H100 (80GB) & 80\,GB & 3.35\,TB/s & 990\,TFLOPS & $\sim$\,50\,MB \\
+H200        & 141\,GB & 4.8\,TB/s & 990\,TFLOPS & $\sim$\,50\,MB \\
+B200        & 192\,GB & 8.0\,TB/s & 2250\,TFLOPS & $\sim$\,64\,MB \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{remark}
+注意代际提升的规律：从 A100 到 H100，算力提升约 $3\times$，带宽提升约 $1.7\times$。这意味着 \textbf{ridge point 变高了}——更多操作变成 memory-bound。这是硬件趋势推动算法优化（如 FlashAttention、kernel fusion）变得越来越重要的根本原因。
+\end{remark}
+
+
+% ============================================================
+\section{Compute-Bound vs Memory-Bound / \cn{计算瓶颈与内存瓶颈}}
+\label{ch8:sec:compute-memory-bound}
+% ============================================================
+
+理解所有 GPU 优化的第一步，是搞清楚一个操作的"瓶颈"在哪里。GPU 有两种资源：\textbf{算力}（每秒能做多少次浮点运算）和\textbf{带宽}（每秒能搬多少字节数据）。任何操作的实际速度，取决于哪个资源先耗尽。
+
+\subsection{Arithmetic Intensity / \cn{算术强度}}
+
+\begin{definition}{算术强度 / Arithmetic Intensity}{ch8:def:arithmetic-intensity}
+给定一个操作，其\vocabterm{Arithmetic Intensity}{算术强度}（AI）定义为：
+\[
+  \text{AI} = \frac{\text{FLOPs}(\text{浮点运算次数})}{\text{Bytes}(\text{访问的显存字节数})}
+\]
+单位是 FLOPs/Byte。它衡量的是"每搬一个字节的数据，能做多少次计算"。
+\end{definition}
+
+直觉上，AI 越高，说明数据搬运"值回票价"：搬一次数据能做很多计算。AI 越低，说明大部分时间在等数据搬运，算力闲置。
+
+\textbf{两类典型操作}：
+
+\begin{itemize}
+  \item \textbf{高 AI（Compute-bound）}：\vocabterm{GEMM}{通用矩阵乘法}（General Matrix Multiply）。两个矩阵 $A \in \R^{m \times k}$、$B \in \R^{k \times n}$ 相乘，FLOPs $= 2mkn$，读写字节 $= (mk + kn + mn) \times \text{bytes\_per\_element}$。当维度很大时，AI $\propto \min(m, k, n)$，随矩阵维度线性增长。
+  \item \textbf{低 AI（Memory-bound）}：LayerNorm、Softmax、逐元素操作（GeLU、ReLU 等）。每个元素只做 $O(1)$ 次运算，但每个元素都要从 HBM 读出、写回。AI $\approx O(1)$，不随输入大小增长。
+\end{itemize}
+
+\begin{warningbox}[矩阵乘法的 AI 为什么高]
+矩阵乘法 $C = AB$ 中，输出 $C_{ij} = \sum_{l=1}^{k} A_{il} B_{lj}$ 需要 $2k$ 次运算（$k$ 次乘法 + $k$ 次加法）。但 $A$ 的第 $i$ 行被所有 $n$ 列的输出复用，$B$ 的第 $j$ 列被所有 $m$ 行的输出复用。这种\textbf{数据复用}使得读入的数据能支撑远超其字节数的计算量。相反，逐元素操作（如 $y_i = \text{GeLU}(x_i)$）每读一个元素只做几次运算，没有数据复用。
+\end{warningbox}
+
+\subsection{Roofline Model / \cn{天花板模型}}
+
+GPU 有两个"天花板"：
+
+\begin{enumerate}
+  \item \textbf{计算峰值}（Peak Compute）：如 A100 的 BF16 Tensor Core 峰值为 312\,TFLOPS
+  \item \textbf{带宽峰值}（Peak Bandwidth）：如 A100 HBM2e 带宽为 2\,TB/s
+\end{enumerate}
+
+两个天花板的交叉点叫做 \vocabterm{Ridge Point}{脊点}：
+
+\begin{equation}
+  \text{Ridge Point} = \frac{\text{Peak Compute}}{\text{Peak Bandwidth}}
+  = \frac{312 \times 10^{12}}{2 \times 10^{12}} = 156 \;\text{FLOPs/Byte}
+  \label{ch8:eq:ridge-point}
+\end{equation}
+
+\begin{definition}{Roofline 判据 / Roofline Criterion}{ch8:def:roofline}
+\begin{itemize}
+  \item 若 $\text{AI} < \text{Ridge Point}$，操作是 \textbf{memory-bound}：带宽先耗尽，算力闲置。优化方向是\textbf{减少数据搬运}（kernel fusion、FlashAttention）。
+  \item 若 $\text{AI} > \text{Ridge Point}$，操作是 \textbf{compute-bound}：算力先耗尽，带宽有余。优化方向是\textbf{用更快的数据格式}（BF16/FP8 Tensor Core）或增加并行度。
+\end{itemize}
+\end{definition}
+
+% ── Roofline 模型图（TikZ 图2） ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  \begin{axis}[
+    width=12cm, height=7cm,
+    xlabel={$\text{Arithmetic Intensity (FLOPs/Byte)}$},
+    ylabel={$\text{Performance (TFLOPS)}$},
+    xmin=0.5, xmax=5000,
+    ymin=1, ymax=600,
+    xmode=log, ymode=log,
+    log basis x=10,
+    log basis y=10,
+    grid=major,
+    grid style={borderwarm, thin},
+    axis line style={thick, textmain},
+    tick label style={color=textbody},
+    label style={color=textmain, font=\small},
+    legend pos=south east,
+    legend style={font=\footnotesize, draw=borderwarm},
+  ]
+    % Memory-bound region: performance = AI * bandwidth
+    % bandwidth = 2 TB/s = 2000 GB/s, performance in TFLOPS
+    % perf = AI * 2 (TFLOPS)
+    \addplot[domain=0.5:156, samples=50, thick, color=defblue]
+      {x * 2};
+    \addlegendentry{$\text{Memory-bound: } \text{Perf} = \text{AI} \times \text{BW}$}
+
+    % Compute-bound region: performance = peak compute
+    \addplot[domain=156:5000, samples=50, thick, color=redprimary]
+      {312};
+    \addlegendentry{$\text{Compute-bound: } \text{Perf} = 312\,\text{TFLOPS}$}
+
+    % Ridge point
+    \addplot[only marks, mark=*, mark size=3pt, color=accentgold]
+      coordinates {(156, 312)};
+
+    % Ridge point label
+    \node[above right, font=\footnotesize\bfseries, color=accentgold] at (axis cs:156, 312)
+      {Ridge Point (156, 312)};
+
+    % Annotations for typical operations
+    \addplot[only marks, mark=triangle*, mark size=3pt, color=thmgreen]
+      coordinates {(4, 8)};
+    \node[right, font=\footnotesize, color=thmgreen] at (axis cs:4.5, 8)
+      {LayerNorm};
+
+    \addplot[only marks, mark=triangle*, mark size=3pt, color=thmgreen]
+      coordinates {(6, 12)};
+    \node[right, font=\footnotesize, color=thmgreen] at (axis cs:6.5, 12)
+      {Softmax};
+
+    \addplot[only marks, mark=square*, mark size=3pt, color=exorange]
+      coordinates {(1200, 312)};
+    \node[above, font=\footnotesize, color=exorange] at (axis cs:1200, 280)
+      {GEMM ($d{=}4096$)};
+
+  \end{axis}
+\end{tikzpicture}
+\end{center}
+
+\begin{example}{Transformer 中的 GEMM 算术强度 / GEMM Arithmetic Intensity}{ch8:ex:gemm-ai}
+考虑 Transformer MLP 的第一层线性变换：输入 $X \in \R^{BT \times d}$，权重 $W_1 \in \R^{d \times 4d}$，输出 $Y = XW_1$。
+
+以 BF16（2 字节/元素）为例，设 $BT = 2048$，$d = 4096$：
+\begin{align*}
+  \text{FLOPs} &= 2 \times 2048 \times 4096 \times 16384 \approx 2.75 \times 10^{11} \\
+  \text{Bytes} &= (2048 \times 4096 + 4096 \times 16384 + 2048 \times 16384) \times 2
+               \approx 2.18 \times 10^{8} \\
+  \text{AI}    &= \frac{2.75 \times 10^{11}}{2.18 \times 10^{8}} \approx 1260 \;\text{FLOPs/Byte}
+\end{align*}
+
+$1260 \gg 156$（Ridge Point），所以这个 GEMM 操作是 \textbf{compute-bound}。Tensor Core 的 BF16 加速在这里非常有效。
+
+对比 RMSNorm：每个元素只需要几次算术操作（平方、求和、除法），AI $\approx 4$--$8$ FLOPs/Byte，远小于 156，是 \textbf{memory-bound}。
+\end{example}
+
+\subsection{Kernel Fusion / \cn{算子融合}}
+
+\begin{definition}{算子融合 / Kernel Fusion}{ch8:def:kernel-fusion}
+\vocabterm{Kernel Fusion}{算子融合} 是将多个 memory-bound 操作合并成一个 GPU kernel 的优化技术。合并后，中间结果保留在 SRAM（寄存器/shared memory）中，避免反复写入和读取 HBM。
+\end{definition}
+
+例如，在 Transformer 的注意力计算中，标准实现需要：
+\begin{enumerate}
+  \item 计算 $S = QK^\top$ $\to$ 写入 HBM
+  \item 从 HBM 读 $S$，计算 $P = \text{softmax}(S)$ $\to$ 写入 HBM
+  \item 从 HBM 读 $P$，计算 $O = PV$ $\to$ 写入 HBM
+\end{enumerate}
+
+每一步都有一次完整的 HBM 读写。FlashAttention 的核心思路就是将这三步融合为一个 kernel，中间结果（$S$ 和 $P$ 矩阵）全部保留在 SRAM 中。
+
+\begin{keypoint}
+Kernel fusion 对 memory-bound 操作效果显著（减少 HBM 访问次数），但对 compute-bound 操作几乎无效（瓶颈不在数据搬运）。实践中，PyTorch 的 \texttt{torch.compile} 会自动将连续的逐元素操作融合为一个 kernel。
+\end{keypoint}
+
+
+% ============================================================
+\section{Floating-Point Formats / \cn{浮点数格式}}
+\label{ch8:sec:floating-point}
+% ============================================================
+
+在 LLM 的训练和推理中，选择合适的数值精度是在\textbf{模型质量}与\textbf{计算效率}之间的核心权衡。本节详细介绍各种浮点格式的位布局、表示范围和适用场景。
+
+\subsection{IEEE 754 浮点数回顾}
+
+\begin{definition}{浮点数表示 / Floating-Point Representation}{ch8:def:float-repr}
+一个浮点数由三部分组成：
+\[
+  (-1)^{s} \times 2^{e - \text{bias}} \times (1 + m)
+\]
+其中：
+\begin{itemize}
+  \item $s$：符号位（sign），1 bit，0 表示正数，1 表示负数
+  \item $e$：指数位（exponent），决定数值的\textbf{量级}（dynamic range）
+  \item $m$：尾数位（mantissa/significand），决定数值的\textbf{精度}（precision）
+  \item $\text{bias}$：指数偏移量，使指数可以表示负数
+\end{itemize}
+\end{definition}
+
+指数位越多，能表示的数值范围越大（dynamic range 越广）。尾数位越多，相邻两个可表示数之间的间距越小（精度越高）。在总位数固定的情况下，这两者是\textbf{零和博弈}。
+
+\subsection{常见格式对比}
+
+% ── 浮点格式位布局对比图（TikZ 图3） ──
+\begin{center}
+\begin{tikzpicture}[font=\small, >=Stealth]
+  % Helper: draw a bit layout bar
+  % Args: y-position, name, sign-bits, exp-bits, mantissa-bits, total-bits
+  \def\bitbar#1#2#3#4#5#6{
+    \def\yy{#1}
+    \def\bname{#2}
+    \def\sbits{#3}
+    \def\ebits{#4}
+    \def\mbits{#5}
+    \def\tbits{#6}
+    % Scale: 0.35cm per bit
+    \pgfmathsetmacro{\scale}{0.35}
+    \pgfmathsetmacro{\swidth}{\sbits*\scale}
+    \pgfmathsetmacro{\ewidth}{\ebits*\scale}
+    \pgfmathsetmacro{\mwidth}{\mbits*\scale}
+    \pgfmathsetmacro{\totalw}{\swidth+\ewidth+\mwidth}
+    % Label
+    \node[anchor=east, font=\bfseries\small, color=textmain] at (-0.3, \yy+0.35) {\bname};
+    \node[anchor=east, font=\scriptsize, color=textmuted] at (-0.3, \yy-0.05) {\tbits\,bits};
+    % Sign
+    \fill[lightpurple, rounded corners=1pt] (0, \yy) rectangle (\swidth, \yy+0.7);
+    \draw[vocabpurple, thick] (0, \yy) rectangle (\swidth, \yy+0.7);
+    \node[font=\scriptsize\bfseries, color=vocabpurple] at (\swidth/2, \yy+0.35) {S};
+    % Exponent
+    \fill[lightblue, rounded corners=1pt] (\swidth, \yy) rectangle (\swidth+\ewidth, \yy+0.7);
+    \draw[defblue, thick] (\swidth, \yy) rectangle (\swidth+\ewidth, \yy+0.7);
+    \node[font=\scriptsize\bfseries, color=defblue] at (\swidth+\ewidth/2, \yy+0.35) {Exp (\ebits)};
+    % Mantissa
+    \fill[lightgreen, rounded corners=1pt] (\swidth+\ewidth, \yy) rectangle (\totalw, \yy+0.7);
+    \draw[thmgreen, thick] (\swidth+\ewidth, \yy) rectangle (\totalw, \yy+0.7);
+    \node[font=\scriptsize\bfseries, color=thmgreen] at (\swidth+\ewidth+\mwidth/2, \yy+0.35) {Mantissa (\mbits)};
+  }
+
+  % FP32
+  \bitbar{5.5}{FP32}{1}{8}{23}{32}
+  % FP16
+  \bitbar{3.8}{FP16}{1}{5}{10}{16}
+  % BF16
+  \bitbar{2.1}{BF16}{1}{8}{7}{16}
+  % FP8 (E4M3)
+  \bitbar{0.4}{FP8 (E4M3)}{1}{4}{3}{8}
+
+  % Legend
+  \fill[lightpurple] (0, -0.8) rectangle (0.5, -0.5);
+  \draw[vocabpurple] (0, -0.8) rectangle (0.5, -0.5);
+  \node[anchor=west, font=\scriptsize, color=textbody] at (0.6, -0.65) {Sign (1 bit)};
+
+  \fill[lightblue] (3, -0.8) rectangle (3.5, -0.5);
+  \draw[defblue] (3, -0.8) rectangle (3.5, -0.5);
+  \node[anchor=west, font=\scriptsize, color=textbody] at (3.6, -0.65) {Exponent};
+
+  \fill[lightgreen] (6, -0.8) rectangle (6.5, -0.5);
+  \draw[thmgreen] (6, -0.8) rectangle (6.5, -0.5);
+  \node[anchor=west, font=\scriptsize, color=textbody] at (6.6, -0.65) {Mantissa};
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{l C{1.5cm} C{1.5cm} C{1.5cm} C{2.8cm} C{2.8cm}}
+\toprule
+\tblhdr{格式} & \tblhdr{总位数} & \tblhdr{指数位} & \tblhdr{尾数位} & \tblhdr{最大值} & \tblhdr{最小正规数} \\
+\midrule
+FP32  & 32 & 8  & 23 & $\sim 3.4 \times 10^{38}$  & $\sim 1.2 \times 10^{-38}$ \\
+FP16  & 16 & 5  & 10 & $65504$                     & $\sim 6.1 \times 10^{-5}$ \\
+BF16  & 16 & 8  & 7  & $\sim 3.4 \times 10^{38}$   & $\sim 1.2 \times 10^{-38}$ \\
+FP8 (E4M3) & 8 & 4 & 3 & $448$                     & $\sim 0.015625$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{FP16 vs BF16：一个关键选择}
+
+FP16 和 BF16 都是 16 位格式，占用相同内存，但位分配策略完全不同：
+
+\begin{itemize}
+  \item \textbf{FP16}（5 位指数 + 10 位尾数）：精度更高（相邻可表示数间距更小），但 dynamic range 很窄（最大值仅 65504）。超过 65504 的数值会变成 $\texttt{inf}$（溢出）。
+  \item \textbf{BF16}（8 位指数 + 7 位尾数）：精度较低，但 dynamic range 与 FP32 完全相同（同样 8 位指数）。可以看作 FP32 的"截断版"——直接砍掉低 16 位尾数。
+\end{itemize}
+
+\begin{warningbox}[FP16 的溢出风险]
+LLM 训练中，损失函数值、梯度范数、注意力 logits 等中间值可能远超 65504。使用 FP16 时，这些值会溢出为 $\texttt{inf}$/$\texttt{NaN}$，导致训练崩溃。BF16 因为与 FP32 共享相同的 dynamic range，几乎不会出现溢出问题。这就是为什么现代 LLM 训练\textbf{普遍选择 BF16 而非 FP16}。
+\end{warningbox}
+
+\begin{example}{BF16 的精度限制 / BF16 Precision Limitation}{ch8:ex:bf16-precision}
+BF16 只有 7 位尾数，能区分的最小相对差异约为 $2^{-7} \approx 0.78\%$。
+
+考虑一个权重 $w = 1.0$ 和一个小梯度 $\Delta w = 0.0001$。更新后的值应该是 $w' = 1.0001$。但在 BF16 中：
+\begin{itemize}
+  \item $1.0$ 可以精确表示
+  \item $0.0001$ 可以精确表示（BF16 在接近 0 时精度足够）
+  \item 但 $1.0001$ \textbf{无法}精确表示——它会被舍入回 $1.0$
+\end{itemize}
+
+这就是为什么混合精度训练需要在 FP32 中维护 master weights：\textbf{小梯度在 BF16 精度下会被吞掉}。
+\end{example}
+
+
+% ============================================================
+\section{Mixed-Precision Training / \cn{混合精度训练}}
+\label{ch8:sec:mixed-precision}
+% ============================================================
+
+\vocabterm{Mixed-Precision Training}{混合精度训练} 是在训练过程中对不同操作使用不同精度的技术。其核心目标是：用低精度（BF16/FP16）加速计算、节省内存，同时用高精度（FP32）维持数值稳定性。
+
+\subsection{混合精度训练的工作流程}
+
+\begin{definition}{混合精度训练协议 / Mixed-Precision Training Protocol}{ch8:def:mixed-precision}
+混合精度训练维护以下数据：
+\begin{enumerate}
+  \item \textbf{Master Weights}（FP32）：模型参数的高精度副本，用于梯度更新
+  \item \textbf{BF16 Weights}：Master weights 的低精度副本，用于 forward 和 backward pass
+  \item \textbf{Activations}（BF16）：前向传播的中间结果
+  \item \textbf{Gradients}（BF16 $\to$ FP32）：反向传播计算得到的梯度，最终累积到 FP32
+\end{enumerate}
+\end{definition}
+
+% ── 混合精度训练流程图（TikZ 图4） ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={draw, rounded corners=4pt, minimum width=3.5cm, minimum height=1cm,
+                align=center, thick},
+  arrow/.style={-{Stealth[length=5pt]}, thick},
+  node distance=0.6cm and 1.2cm
+]
+  % Master weights
+  \node[block, fill=lightblue, text=defblue] (master) {Master Weights\\(FP32)};
+
+  % Cast to BF16
+  \node[block, fill=bgaccent, text=exorange, right=2.5cm of master] (bf16w)
+    {BF16 Weights\\(\text{cast})};
+
+  % Forward pass
+  \node[block, fill=lightgreen, text=thmgreen, below=1.2cm of bf16w] (fwd)
+    {Forward Pass\\(BF16)};
+
+  % Loss
+  \node[block, fill=lightyellow, text=exorange, below=of fwd] (loss)
+    {Loss $\mathcal{L}$};
+
+  % Backward pass
+  \node[block, fill=lightgreen, text=thmgreen, below=of loss] (bwd)
+    {Backward Pass\\(BF16)};
+
+  % Gradients
+  \node[block, fill=lightpurple, text=vocabpurple, left=2.5cm of bwd] (grads)
+    {Gradients\\BF16 $\to$ FP32};
+
+  % Optimizer update
+  \node[block, fill=lightblue, text=defblue, above=1.2cm of grads] (optim)
+    {Optimizer Update\\(FP32)};
+
+  % Arrows
+  \draw[arrow, color=defblue] (master) -- node[above, font=\scriptsize, color=textmuted] {\text{cast}} (bf16w);
+  \draw[arrow, color=thmgreen] (bf16w) -- node[right, font=\scriptsize, color=textmuted] {\text{input} $X$} (fwd);
+  \draw[arrow, color=thmgreen] (fwd) -- (loss);
+  \draw[arrow, color=thmgreen] (loss) -- (bwd);
+  \draw[arrow, color=vocabpurple] (bwd) -- node[below, font=\scriptsize, color=textmuted] {\text{cast to FP32}} (grads);
+  \draw[arrow, color=defblue] (grads) -- (optim);
+  \draw[arrow, color=defblue] (optim) -- node[left, font=\scriptsize, color=textmuted] {\text{update}} (master);
+\end{tikzpicture}
+\end{center}
+
+\subsection{为什么需要 FP32 Master Weights}
+
+混合精度训练的核心洞察在于两个观察：
+
+\begin{enumerate}
+  \item \textbf{矩阵乘法对舍入噪声容忍度高}：矩阵乘法会对大量元素求和，个别元素的舍入误差会被平均掉。因此 forward 和 backward pass 使用 BF16 几乎不影响训练质量。
+  \item \textbf{权重更新需要高精度}：梯度通常远小于权重本身。如果用 BF16 直接做 $w \gets w - \eta \cdot g$，当 $\eta \cdot g \ll w$ 时，更新会被舍入掉（如上面 Example~\ref{ch8:ex:bf16-precision} 所示）。FP32 master weights 解决这个问题：小梯度可以在 FP32 中精确累积。
+\end{enumerate}
+
+\begin{remark}
+一个常见误解是"BF16 不能表示小数"。实际上，BF16 在接近 0 时精度是足够的——$0.0001$ 可以表示。问题出在\textbf{加法}：$1.0 + 0.0001$ 在 BF16 中等于 $1.0$，因为 $1.0$ 附近的两个相邻可表示数间距约为 $0.0078$，远大于 $0.0001$。这不是"小数不能表示"，而是"大数吃掉小数"。
+\end{remark}
+
+\subsection{PyTorch 中的混合精度实践}
+
+PyTorch 提供两种主要的混合精度使用方式：
+
+\textbf{方式一：直接用 BF16 加载模型}
+
+\begin{lstlisting}[language=Python, caption={BF16 加载模型}]
+# HuggingFace Transformers
+model = AutoModelForCausalLM.from_pretrained(
+    "meta-llama/Llama-3-8B",
+    torch_dtype=torch.bfloat16  # all weights in BF16
+)
+# Or manually
+model = MyModel()
+model = model.to(torch.bfloat16)  # cast all params
+\end{lstlisting}
+
+这种方式下，所有权重和运算都在 BF16 中进行。对于\textbf{推理}来说通常足够，但训练时缺少 FP32 master weights。
+
+\textbf{方式二：自动混合精度（AMP）}
+
+\begin{lstlisting}[language=Python, caption={PyTorch AMP}]
+# torch.autocast manages per-op precision
+with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+    output = model(x)
+    loss = criterion(output, y)
+# Gradients are computed in BF16, accumulated in FP32
+loss.backward()
+optimizer.step()  # FP32 update
+\end{lstlisting}
+
+\texttt{torch.autocast} 会自动为每个操作选择精度：
+\begin{itemize}
+  \item \textbf{BF16}：矩阵乘法（对舍入噪声容忍度高）
+  \item \textbf{FP32}：Softmax、LayerNorm、损失函数（需要数值精度）
+\end{itemize}
+
+\begin{templatebox}[混合精度选择速查]
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{场景} & \tblhdr{推荐} & \tblhdr{理由} \\
+\midrule
+推理（LLM 部署） & BF16 & 内存减半，速度翻倍，质量几乎无损 \\
+训练（标准） & AMP + BF16 & Master weights 在 FP32，运算在 BF16 \\
+训练（大模型） & AMP + BF16 & 同上，配合 gradient checkpointing \\
+训练（老 GPU） & AMP + FP16 + Loss Scaling & 不支持 BF16 的旧 GPU \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{templatebox}
+
+
+% ============================================================
+\section{Loss Scaling / \cn{损失缩放}}
+\label{ch8:sec:loss-scaling}
+% ============================================================
+
+\vocabterm{Loss Scaling}{损失缩放} 是 FP16 混合精度训练中的一个关键技巧。它解决的问题是：FP16 的 dynamic range 较窄（最大值仅 65504，最小正规数约 $6 \times 10^{-5}$），小梯度容易\textbf{下溢}（underflow）为零。
+
+\begin{definition}{梯度下溢 / Gradient Underflow}{ch8:def:gradient-underflow}
+当梯度值小于浮点格式能表示的最小正规数时，该梯度被舍入为零，称为\vocabterm{Gradient Underflow}{梯度下溢}。在 FP16 中，小于 $\sim 6 \times 10^{-5}$ 的梯度会下溢。LLM 训练中，许多参数的梯度确实在这个量级。
+\end{definition}
+
+\begin{warningbox}[为什么 BF16 不需要 Loss Scaling]
+BF16 虽然精度低（7 位尾数），但 dynamic range 与 FP32 相同（8 位指数），最小正规数约 $1.2 \times 10^{-38}$，远小于常见梯度值。因此 BF16 几乎不会遇到梯度下溢问题，\textbf{不需要 Loss Scaling}。这是 BF16 优于 FP16 的另一个重要原因。
+\end{warningbox}
+
+\subsection{静态与动态 Loss Scaling}
+
+Loss Scaling 的核心思想：在反向传播\textbf{之前}将损失值乘以一个大常数 $\alpha$，使得所有梯度等比例放大，避免下溢。在优化器更新\textbf{之前}再除以 $\alpha$ 恢复原始梯度。
+
+\begin{enumerate}
+  \item \textbf{Static Loss Scaling}：$\alpha$ 是一个固定值（如 $1024$ 或 $65536$）。简单但可能导致溢出（如果 $\alpha$ 太大）或仍然下溢（如果 $\alpha$ 太小）。
+  \item \textbf{Dynamic Loss Scaling}：动态调整 $\alpha$。策略如下：
+  \begin{itemize}
+    \item 初始设 $\alpha$ 为一个较大值（如 $2^{16}$）
+    \item 每 $N$ 步（如 2000 步）没有出现 $\texttt{inf}$/$\texttt{NaN}$，就将 $\alpha$ 翻倍
+    \item 一旦检测到 $\texttt{inf}$/$\texttt{NaN}$，跳过这一步更新，并将 $\alpha$ 减半
+  \end{itemize}
+\end{enumerate}
+
+\begin{lstlisting}[language=Python, caption={PyTorch GradScaler}]
+scaler = torch.amp.GradScaler()
+
+for batch in dataloader:
+    optimizer.zero_grad()
+    with torch.autocast(device_type='cuda', dtype=torch.float16):
+        output = model(batch)
+        loss = criterion(output, target)
+
+    scaler.scale(loss).backward()   # loss * alpha
+    scaler.step(optimizer)          # unscale + update
+    scaler.update()                 # adjust alpha
+\end{lstlisting}
+
+\begin{remark}
+如果使用 BF16（现代 GPU 的标准选择），通常不需要 \texttt{GradScaler}，直接用 \texttt{torch.autocast(dtype=torch.bfloat16)} 即可。Loss Scaling 主要用于不支持 BF16 的旧 GPU（如 V100 之前的型号）使用 FP16 训练的场景。
+\end{remark}
+
+
+% ============================================================
+\section{Training Memory Breakdown / \cn{训练内存分解}}
+\label{ch8:sec:memory-breakdown}
+% ============================================================
+
+理解 LLM 训练的内存开销，对于选择精度和并行策略至关重要。
+
+\begin{definition}{混合精度训练内存组成 / Mixed-Precision Training Memory}{ch8:def:train-memory}
+对于一个有 $N$ 个参数的模型，使用 BF16 混合精度 + Adam 优化器，内存组成为：
+\begin{align*}
+  \text{Parameters (BF16)}          &= 2N \;\text{bytes} \\
+  \text{Gradients (BF16)}           &= 2N \;\text{bytes} \\
+  \text{Master Weights (FP32)}      &= 4N \;\text{bytes} \\
+  \text{Adam first moment (FP32)}   &= 4N \;\text{bytes} \\
+  \text{Adam second moment (FP32)}  &= 4N \;\text{bytes} \\
+  \hline
+  \text{Total}                      &= 16N \;\text{bytes}
+\end{align*}
+\end{definition}
+
+\begin{example}{LLaMA-3 70B 的训练内存 / LLaMA-3 70B Training Memory}{ch8:ex:llama70b-memory}
+$N = 70 \times 10^9$ 个参数：
+\begin{align*}
+  \text{Parameter + Optimizer states} &= 16 \times 70 \times 10^9 = 1120 \;\text{GB} = 1.09 \;\text{TB}
+\end{align*}
+单张 A100 (80\,GB) 完全无法装下，需要使用模型并行（如 FSDP/ZeRO 将参数和优化器状态分片到多张卡上）。
+
+还需要加上\textbf{激活值内存}（取决于 batch size 和序列长度）和\textbf{临时缓冲区}。
+\end{example}
+
+\begin{templatebox}[每参数内存速查]
+\begin{center}
+\begin{tabularx}{\textwidth}{l C{2.5cm} X}
+\toprule
+\tblhdr{场景} & \tblhdr{每参数字节数} & \tblhdr{说明} \\
+\midrule
+推理（BF16） & 2 bytes & 仅需存储参数 \\
+推理（INT8 量化） & 1 byte & 参数量化为 INT8 \\
+推理（INT4 量化） & 0.5 bytes & 参数量化为 INT4 \\
+训练（BF16 + Adam） & 16 bytes & 参数 + 梯度 + 优化器状态 \\
+训练（BF16 + SGD） & 8 bytes & 无一二阶矩，仅 master weights \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{templatebox}
+
+
+% ============================================================
+\section{Quantization / \cn{量化}}
+\label{ch8:sec:quantization}
+% ============================================================
+
+\vocabterm{Quantization}{量化} 是将模型参数从高精度格式（如 FP32/BF16）映射到低精度格式（如 INT8/INT4）的技术。其主要目的是减少内存占用和加速推理。
+
+\subsection{量化的基本原理}
+
+\begin{definition}{线性量化 / Linear Quantization}{ch8:def:linear-quant}
+给定一组浮点值 $\{x_1, x_2, \ldots, x_n\}$，线性量化将每个值映射为一个整数：
+\[
+  x_{\text{int}} = \text{round}\!\left(\frac{x - z}{s}\right), \quad
+  s = \frac{x_{\max} - x_{\min}}{2^b - 1}, \quad
+  z = x_{\min}
+\]
+其中 $s$ 是\vocabterm{Scale}{缩放因子}，$z$ 是\vocabterm{Zero Point}{零点}，$b$ 是目标位宽。反量化为：
+\[
+  \hat{x} = x_{\text{int}} \times s + z
+\]
+\end{definition}
+
+% ── 量化映射示意图（TikZ 图5） ──
+\begin{center}
+\begin{tikzpicture}[font=\small, >=Stealth]
+  % FP32 number line
+  \draw[thick, color=defblue] (0, 3) -- (10, 3);
+  \node[above, font=\bfseries\small, color=defblue] at (5, 3.3) {FP32 / BF16（连续值）};
+  % Tick marks for continuous values
+  \foreach \x/\v in {0.5/{-1.2}, 2.0/{-0.5}, 3.5/{0.0}, 5.0/{0.5}, 6.5/{1.0}, 8.0/{1.5}, 9.5/{2.0}} {
+    \draw[color=defblue] (\x, 2.85) -- (\x, 3.15);
+    \node[below, font=\scriptsize, color=textbody] at (\x, 2.8) {$\v$};
+  }
+
+  % Arrow
+  \draw[ultra thick, -{Stealth[length=8pt]}, color=redprimary]
+    (5, 2.3) -- node[right, font=\small\bfseries, color=redprimary] {$\text{Quantize}$} (5, 1.2);
+
+  % INT8 number line
+  \draw[thick, color=thmgreen] (0, 0.5) -- (10, 0.5);
+  \node[above, font=\bfseries\small, color=thmgreen] at (5, 0.8) {INT8（离散值，$-128$ 到 $127$）};
+  % Tick marks for discrete values
+  \foreach \x/\v in {0.5/{-128}, 2.2/{-64}, 3.9/{0}, 5.6/{64}, 7.3/{96}, 9.0/{127}} {
+    \fill[thmgreen] (\x, 0.5) circle (2pt);
+    \node[below, font=\scriptsize, color=textbody] at (\x, 0.3) {$\v$};
+  }
+
+  % Dequantize arrow
+  \draw[thick, -{Stealth[length=6pt]}, color=accentgold, dashed]
+    (8, 1.2) -- node[right, font=\small, color=accentgold] {$\text{Dequantize}$} (8, 2.3);
+\end{tikzpicture}
+\end{center}
+
+\subsection{量化粒度}
+
+量化的 scale 和 zero point 可以在不同粒度上计算：
+
+\begin{itemize}
+  \item \textbf{Per-tensor}：整个张量共享一组 $(s, z)$。最简单，但精度最低。
+  \item \textbf{Per-channel}：每个输出通道（权重矩阵的每一行）有独立的 $(s, z)$。精度和效率的良好平衡，是最常用的方式。
+  \item \textbf{Per-group}：将通道进一步分组（如每 128 个元素一组），每组独立量化。精度最高，但 scale 的存储开销也最大。
+\end{itemize}
+
+\subsection{INT8 量化}
+
+INT8 量化将 16/32 位参数压缩为 8 位整数，内存减少 $2\times$--$4\times$。
+
+\begin{definition}{LLM.int8() / 异常值感知量化}{ch8:def:llm-int8}
+Dettmers et al.\ (2022) 提出的 \texttt{LLM.int8()} 方法解决了一个关键问题：LLM 的激活值中存在少量\textbf{异常值}（outliers），其绝对值远大于其他值。如果直接用 INT8 量化，这些异常值会占据大部分量化范围，严重降低其他正常值的精度。
+
+解决方案：\textbf{混合精度分解}
+\begin{enumerate}
+  \item 检测异常值维度（绝对值 $> 6$ 的特征维度）
+  \item 异常值维度保持 FP16 计算
+  \item 其余维度用 INT8 量化计算
+  \item 合并两部分结果
+\end{enumerate}
+\end{definition}
+
+\begin{lstlisting}[language=Python, caption={使用 bitsandbytes 进行 INT8 量化}]
+import bitsandbytes as bnb
+
+# Replace nn.Linear with quantized version
+def replace_linear_with_8bit(model):
+    for name, child in model.named_children():
+        if isinstance(child, nn.Linear):
+            new_layer = bnb.nn.Linear8bitLt(
+                child.in_features, child.out_features,
+                bias=child.bias is not None,
+                has_fp16_weights=False,
+            )
+            new_layer.weight = bnb.nn.Int8Params(
+                child.weight.data, requires_grad=False,
+            )
+            if child.bias is not None:
+                new_layer.bias = nn.Parameter(child.bias.data)
+            setattr(model, name, new_layer)
+        else:
+            replace_linear_with_8bit(child)
+    return model
+
+model = replace_linear_with_8bit(model).to('cuda')
+\end{lstlisting}
+
+\subsection{INT4 量化}
+
+INT4 将每个参数压缩到仅 4 位（0.5 byte），相比 BF16 节省 $4\times$ 内存。这使得 70B 参数模型可以在单张 24\,GB 的消费级 GPU 上运行推理（$70 \times 10^9 \times 0.5 = 35$\,GB，配合 offloading 可用）。
+
+\begin{remark}
+INT4 量化的精度损失比 INT8 更大，但通过精心设计的量化方案（如 GPTQ、AWQ），可以将质量下降控制在可接受范围内。一般来说：
+\begin{itemize}
+  \item INT8 量化：质量几乎无损
+  \item INT4 量化：质量有一定下降，具体取决于模型大小和量化方法
+\end{itemize}
+\end{remark}
+
+\subsection{权重量化 vs 激活值量化}
+
+\begin{warningbox}[激活值更难量化]
+权重是静态的（训练完成后固定），可以离线分析其分布并精心选择量化参数。但激活值是动态的（取决于输入），分布随输入变化，且往往有更多异常值。因此：
+\begin{itemize}
+  \item \textbf{仅权重量化}（weight-only quantization）：权重 INT8/INT4，激活值保持 FP16。最简单，推理时内存节省显著。
+  \item \textbf{权重 + 激活值量化}：两者都量化为 INT8，可以使用 INT8 矩阵乘法硬件加速。但激活值量化需要更精细的校准。
+\end{itemize}
+\end{warningbox}
+
+\subsection{PTQ vs QAT}
+
+\begin{definition}{PTQ vs QAT / 训练后量化与量化感知训练}{ch8:def:ptq-qat}
+\begin{itemize}
+  \item \vocabterm{Post-Training Quantization}{训练后量化}（PTQ）：模型正常训练完成后，直接对权重进行量化。不需要额外训练，但可能有精度损失。代表方法：GPTQ、AWQ、SqueezeLLM。
+  \item \vocabterm{Quantization-Aware Training}{量化感知训练}（QAT）：在训练过程中模拟量化操作，让模型学习适应量化引起的精度损失。精度更高，但需要额外的训练开销。
+\end{itemize}
+\end{definition}
+
+QAT 的核心思想是在前向传播中插入\textbf{伪量化}（fake quantization）操作：
+
+\begin{equation}
+  \hat{w} = \text{dequantize}(\text{quantize}(w)) = \text{round}\!\left(\frac{w - z}{s}\right) \times s + z
+  \label{ch8:eq:fake-quant}
+\end{equation}
+
+前向传播使用 $\hat{w}$（量化后再反量化的值），反向传播使用 \vocabterm{Straight-Through Estimator}{直通估计器}（STE），即假装 $\text{round}(\cdot)$ 的梯度为 1。
+
+\begin{example}{量化推理内存对比 / Quantized Inference Memory}{ch8:ex:quant-memory}
+以 LLaMA-3 70B（70 billion 参数）为例，推理时仅模型参数的内存：
+\begin{center}
+\begin{tabular}{l r l}
+\toprule
+\tblhdr{精度} & \tblhdr{内存} & \tblhdr{所需 GPU} \\
+\midrule
+FP32 & 280\,GB & 4$\times$ A100 80GB \\
+BF16 & 140\,GB & 2$\times$ A100 80GB \\
+INT8 & 70\,GB  & 1$\times$ A100 80GB \\
+INT4 & 35\,GB  & 1$\times$ RTX 4090 (24GB) + offloading \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+量化使得大模型在消费级硬件上的推理成为可能。
+\end{example}
+
+% ── 量化精度-内存 Tradeoff 图（TikZ 图6） ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  \begin{axis}[
+    width=11cm, height=6cm,
+    xlabel={$\text{Memory per Parameter (bytes)}$},
+    ylabel={$\text{Relative Model Quality (\%)}$},
+    xmin=0, xmax=5,
+    ymin=85, ymax=101,
+    grid=major,
+    grid style={borderwarm, thin},
+    axis line style={thick, textmain},
+    tick label style={color=textbody},
+    label style={color=textmain, font=\small},
+    xtick={0.5, 1, 2, 4},
+    xticklabels={INT4, INT8, BF16, FP32},
+    ytick={88, 90, 92, 94, 96, 98, 100},
+    nodes near coords,
+    every node near coord/.style={font=\scriptsize, color=textmuted, above},
+  ]
+    \addplot[
+      only marks, mark=*, mark size=4pt, color=redprimary,
+      point meta=explicit symbolic,
+    ] coordinates {
+      (4, 100) [baseline]
+      (2, 99.8) [lossless]
+      (1, 99.2) [minimal]
+      (0.5, 96) [some loss]
+    };
+
+    % Trend line
+    \addplot[thick, color=defblue, dashed, domain=0.3:4.5, samples=50]
+      {100 - 4*exp(-1.5*x)};
+  \end{axis}
+\end{tikzpicture}
+\end{center}
+
+
+% ============================================================
+\section{Putting It All Together / \cn{综合应用}}
+\label{ch8:sec:putting-together}
+% ============================================================
+
+\subsection{推理优化决策树}
+
+对于部署 LLM 推理，精度选择的决策流程如下：
+
+\begin{enumerate}
+  \item \textbf{内存充足}（如多卡服务器）$\to$ BF16 推理，最简单且质量最高
+  \item \textbf{内存有限但不极端}（如单张 A100）$\to$ INT8 量化（\texttt{LLM.int8()} 或 GPTQ-8bit），质量几乎无损
+  \item \textbf{内存极有限}（如单张消费级 GPU）$\to$ INT4 量化（GPTQ-4bit、AWQ），质量有一定损失但可接受
+  \item \textbf{需要最大吞吐}$\to$ 权重 INT4 + 激活值 FP8/INT8，配合专用推理引擎（如 vLLM、TensorRT-LLM）
+\end{enumerate}
+
+\subsection{训练优化检查清单}
+
+\begin{templatebox}[训练优化检查清单]
+\begin{enumerate}
+  \item \textbf{精度选择}：使用 BF16 混合精度训练（\texttt{torch.autocast}）。如果 GPU 不支持 BF16（V100 之前），用 FP16 + Dynamic Loss Scaling。
+  \item \textbf{Master weights}：始终在 FP32 维护 master weights 和优化器状态。
+  \item \textbf{Kernel fusion}：使用 \texttt{torch.compile} 自动融合 memory-bound 操作。
+  \item \textbf{FlashAttention}：确保 Attention 使用 FlashAttention 实现。
+  \item \textbf{内存估算}：使用公式 $16N$ bytes 估算模型相关内存（BF16 + Adam），加上激活值内存。
+  \item \textbf{多卡}：若单卡装不下，使用 FSDP/ZeRO 分片参数和优化器状态（详见后续章节）。
+\end{enumerate}
+\end{templatebox}
+
+
+% ============================================================
+\section{Exercises / \cn{练习}}
+\label{ch8:sec:exercises}
+% ============================================================
+
+\begin{exercise}{Roofline 分析 / Roofline Analysis}{ch8:exer:roofline}
+NVIDIA H100 的 BF16 Tensor Core 峰值算力为 990\,TFLOPS，HBM 带宽为 3.35\,TB/s。
+\begin{enumerate}
+  \item 计算 H100 的 Ridge Point。
+  \item 一个 batch size $= 1$，$d = 4096$ 的矩阵-向量乘法 $y = Wx$（$W \in \R^{4096 \times 4096}$，$x \in \R^{4096}$，BF16），其 Arithmetic Intensity 是多少？该操作是 compute-bound 还是 memory-bound？
+  \item 如果将 batch size 增大到 $B = 256$（即 $Y = WX$，$X \in \R^{4096 \times 256}$），AI 如何变化？瓶颈类型是否改变？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item Ridge Point $= \dfrac{990 \times 10^{12}}{3.35 \times 10^{12}} \approx 296$ FLOPs/Byte。
+
+  \item 矩阵-向量乘法 $y = Wx$：
+  \begin{itemize}
+    \item FLOPs $= 2 \times 4096 \times 4096 = 33{,}554{,}432$
+    \item Bytes $= (4096 \times 4096 + 4096 + 4096) \times 2 = 33{,}570{,}816$ bytes（读 $W$、$x$，写 $y$；$W$ 远大于 $x$、$y$）
+    \item AI $= \dfrac{33{,}554{,}432}{33{,}570{,}816} \approx 1.0$ FLOPs/Byte
+  \end{itemize}
+  $1.0 \ll 296$，是 \textbf{memory-bound}。直觉：矩阵每个元素只被用一次（batch size=1 时没有数据复用），相当于做逐元素操作。
+
+  \item $B = 256$：
+  \begin{itemize}
+    \item FLOPs $= 2 \times 4096 \times 4096 \times 256 = 8{,}589{,}934{,}592$
+    \item Bytes $= (4096 \times 4096 + 4096 \times 256 + 4096 \times 256) \times 2 \approx 37{,}748{,}736$ bytes（$W$ 被所有 256 个向量复用）
+    \item AI $= \dfrac{8{,}589{,}934{,}592}{37{,}748{,}736} \approx 228$ FLOPs/Byte
+  \end{itemize}
+  $228 < 296$，仍然是 \textbf{memory-bound}，但已接近 ridge point。进一步增大 batch size 可使其变为 compute-bound。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{内存估算 / Memory Estimation}{ch8:exer:memory}
+一个 13B 参数的模型，使用 BF16 混合精度 + Adam 优化器训练。
+\begin{enumerate}
+  \item 模型参数、梯度和优化器状态共需要多少内存？
+  \item 如果使用 SGD 优化器（无动量），内存需求是多少？
+  \item 推理时（BF16），仅加载模型需要多少内存？如果量化为 INT4 呢？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item BF16 + Adam：$16 \times 13 \times 10^9 = 208$\,GB。需要至少 3 张 A100 80GB（不计激活值内存）。
+  \item BF16 + SGD（无动量）：参数 BF16 ($2N$) + 梯度 BF16 ($2N$) + Master Weights FP32 ($4N$) $= 8N = 104$\,GB。
+  \item 推理 BF16：$2 \times 13 \times 10^9 = 26$\,GB。可放入一张 A100 或一张 RTX 4090。\\
+        推理 INT4：$0.5 \times 13 \times 10^9 = 6.5$\,GB。可放入一张 RTX 3060 (12GB)。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{浮点格式分析 / Floating-Point Format Analysis}{ch8:exer:float-format}
+\begin{enumerate}
+  \item 在 FP16 格式中，$65536$（$= 2^{16}$）能否精确表示？为什么？
+  \item 在 BF16 格式中，$256.5$ 能否精确表示？（提示：$256.5 = 2^8 + 2^{-1}$，考虑 BF16 的尾数位数。）
+  \item 为什么说 BF16 是"FP32 的截断版"？如何将一个 FP32 数转换为 BF16？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item 不能。FP16 的指数位只有 5 位，bias = 15，最大指数 $e_{\max} = 30 - 15 = 15$。最大可表示值为 $(1 + 1 - 2^{-10}) \times 2^{15} = 65504$。$65536 > 65504$，超出 FP16 范围，会表示为 $+\texttt{inf}$。
+
+  \item 可以。$256.5 = 1.00000001_2 \times 2^8$。尾数部分 $0.00000001_2$ 需要 8 位尾数来表示。BF16 有 7 位尾数，不够！因此 $256.5$ \textbf{不能}在 BF16 中精确表示，会被舍入为 $256.0$。
+
+  \textbf{修正}：实际上 $256.5 = 1.000000010_2 \times 2^8$，尾数的有效位是第 8 位（从小数点后开始数），需要 8 位尾数。BF16 只有 7 位，所以\textbf{不能精确表示}。
+
+  \item BF16 和 FP32 共享相同的符号位（1 bit）和指数位（8 bit），区别仅在尾数：FP32 有 23 位尾数，BF16 有 7 位。因此，将 FP32 转换为 BF16 只需\textbf{截断（或舍入）尾数的低 16 位}。在代码中：
+  \begin{lstlisting}[language=Python]
+# FP32 to BF16: truncate lower 16 mantissa bits
+bf16_val = fp32_val.to(torch.bfloat16)
+  \end{lstlisting}
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{混合精度设计 / Mixed-Precision Design}{ch8:exer:mixed-precision}
+解释为什么以下操作适合用 BF16 或必须用 FP32：
+\begin{enumerate}
+  \item 矩阵乘法 $Y = XW$
+  \item Softmax $p_i = \dfrac{e^{x_i}}{\sum_j e^{x_j}}$
+  \item 损失函数 $\mathcal{L} = -\sum_{i} y_i \log p_i$
+  \item Adam 优化器的参数更新
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item \textbf{BF16 可以}。矩阵乘法对大量元素求和，个别元素的舍入误差会被平均，对最终结果影响很小。且矩阵乘法是 compute-bound，BF16 Tensor Core 可以大幅加速。
+  \item \textbf{最好用 FP32}。Softmax 涉及指数运算和归一化求和。当输入值很大时，$e^{x_i}$ 可能溢出；当输入值的差异很小时，归一化结果对精度敏感。BF16 的 7 位尾数可能导致归一化后的概率不准确。
+  \item \textbf{最好用 FP32}。交叉熵损失涉及 $\log$ 运算，当 $p_i$ 接近 0 时，$\log p_i$ 的值很大且变化剧烈，对精度要求高。
+  \item \textbf{必须用 FP32}。权重更新 $w \gets w - \eta \cdot m / (\sqrt{v} + \epsilon)$，当学习率小、梯度小时，更新量远小于权重本身。BF16 会将更新舍入掉。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{量化误差分析 / Quantization Error Analysis}{ch8:exer:quant-error}
+假设一组权重值均匀分布在 $[-1, 1]$ 区间内。
+\begin{enumerate}
+  \item 使用 INT8 对称量化（$z = 0$），计算 scale $s$。
+  \item 量化后的最大绝对误差是多少？
+  \item 如果改用 INT4 对称量化，最大绝对误差如何变化？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item 对称量化：$s = \dfrac{x_{\max}}{2^{b-1} - 1} = \dfrac{1.0}{127} \approx 0.00787$。
+  \item 量化是将连续值映射到最近的量化级别。最大误差为半个量化步长：$\dfrac{s}{2} = \dfrac{0.00787}{2} \approx 0.00394$。
+  \item INT4 对称量化：$s = \dfrac{1.0}{2^3 - 1} = \dfrac{1.0}{7} \approx 0.143$。最大误差 $= \dfrac{0.143}{2} \approx 0.071$。
+
+  INT4 的最大误差约是 INT8 的 $\dfrac{127}{7} \approx 18$ 倍。这就是 INT4 量化需要更精细的校准和分组量化的原因。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{Kernel Fusion 分析 / Kernel Fusion Analysis}{ch8:exer:kernel-fusion}
+在一个 Transformer 层中，RMSNorm 后紧接 GeLU 激活函数。假设输入维度为 $d = 4096$，batch size $\times$ 序列长度 $= 2048$（即共 $2048 \times 4096$ 个元素），使用 BF16。
+\begin{enumerate}
+  \item 如果 RMSNorm 和 GeLU 分别作为两个独立 kernel 执行，总共需要多少字节的 HBM 读写？
+  \item 如果将两者融合为一个 kernel，HBM 读写减少了多少？
+  \item 在 A100 上（带宽 2\,TB/s），未融合和融合版本的理论执行时间分别是多少？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+设 $n = 2048 \times 4096 = 8{,}388{,}608$ 个元素，每个元素 2 bytes（BF16）。
+
+\begin{enumerate}
+  \item 未融合（两个独立 kernel）：
+  \begin{itemize}
+    \item RMSNorm：读输入 ($2n$) + 写输出 ($2n$) $= 4n$ bytes
+    \item GeLU：读输入 ($2n$) + 写输出 ($2n$) $= 4n$ bytes
+    \item 总计：$8n = 8 \times 8{,}388{,}608 \times 2 = 134{,}217{,}728$ bytes $\approx 128$\,MB
+  \end{itemize}
+  注意：RMSNorm 的输出写入 HBM，GeLU 再从 HBM 读回——这个中间读写是浪费的。
+
+  \item 融合（一个 kernel）：
+  \begin{itemize}
+    \item 读输入 ($2n$) + 写最终输出 ($2n$) $= 4n$ bytes $\approx 64$\,MB
+    \item 中间结果（RMSNorm 的输出）保留在 SRAM 中，直接传给 GeLU
+  \end{itemize}
+  HBM 读写减少了 $\dfrac{8n - 4n}{8n} = 50\%$。
+
+  \item 理论执行时间（memory-bound 操作，时间 $\approx$ bytes / bandwidth）：
+  \begin{itemize}
+    \item 未融合：$\dfrac{128 \times 10^6}{2 \times 10^{12}} = 64\,\mu\text{s}$
+    \item 融合：$\dfrac{64 \times 10^6}{2 \times 10^{12}} = 32\,\mu\text{s}$
+  \end{itemize}
+  加速 $2\times$。实际加速还要加上 kernel launch overhead 的节省。
+\end{enumerate}
+\end{solution}

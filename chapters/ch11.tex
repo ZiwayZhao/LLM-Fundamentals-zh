@@ -1,0 +1,1199 @@
+\chapter{Post-training Alignment / \cn{后训练对齐}}
+\label{ch:post-training}
+
+% ── 本章要点 ──
+\begin{examtip}[本章知识要点]
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{节} & \textbf{内容} \\
+\midrule
+\S\ref{sec:ch11-sft} SFT & Base $\to$ Instruct 的第一步，Chat Template，LIMA \\
+\S\ref{sec:ch11-pg} 策略梯度 & REINFORCE，log-derivative trick，baseline，优势函数 \\
+\S\ref{sec:ch11-ppo} PPO & 代理目标，裁剪机制，四种情形分析 \\
+\S\ref{sec:ch11-rlhf} RLHF & 奖励模型，Bradley-Terry，KL 惩罚，RLHF 流水线 \\
+\S\ref{sec:ch11-grpo} GRPO & 群组相对策略优化，无价值网络，Dr.\ GRPO 改进 \\
+\S\ref{sec:ch11-dpo} DPO & 闭式解推导，隐式奖励，工程优势与局限 \\
+\bottomrule
+\end{tabularx}
+\end{examtip}
+
+% ── 词汇表 ──
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch11:vocab}
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{English} & \textbf{中文} & \textbf{首次出现} \\
+\midrule
+Supervised Fine-Tuning (SFT) & 监督微调 & \S\ref{sec:ch11-sft} \\
+policy gradient & 策略梯度 & \S\ref{sec:ch11-pg} \\
+REINFORCE & REINFORCE 算法 & \S\ref{sec:ch11-pg} \\
+baseline & 基线 & \S\ref{sec:ch11-pg} \\
+advantage function & 优势函数 & \S\ref{sec:ch11-pg} \\
+importance sampling & 重要性采样 & \S\ref{sec:ch11-pg} \\
+surrogate objective & 代理目标 & \S\ref{sec:ch11-ppo} \\
+Proximal Policy Optimization (PPO) & 近端策略优化 & \S\ref{sec:ch11-ppo} \\
+reward model (RM) & 奖励模型 & \S\ref{sec:ch11-rlhf} \\
+Bradley-Terry model & Bradley-Terry 模型 & \S\ref{sec:ch11-rlhf} \\
+reward hacking & 奖励黑入 & \S\ref{sec:ch11-rlhf} \\
+RLHF & 基于人类反馈的强化学习 & \S\ref{sec:ch11-rlhf} \\
+Group Relative Policy Optimization (GRPO) & 群组相对策略优化 & \S\ref{sec:ch11-grpo} \\
+Direct Preference Optimization (DPO) & 直接偏好优化 & \S\ref{sec:ch11-dpo} \\
+alignment tax & 对齐税 & \S\ref{sec:ch11-sft} \\
+\bottomrule
+\end{tabularx}
+\end{vocab}
+
+
+% ============================================================
+\section{Supervised Fine-Tuning (SFT) / \cn{监督微调}}
+\label{sec:ch11-sft}
+% ============================================================
+
+\begin{definition}{Supervised Fine-Tuning / 监督微调}{ch11:def:sft}
+\vocabterm{Supervised Fine-Tuning (SFT)}{监督微调}是指在预训练的 Base model 上，使用 $\langle\text{instruction}, \text{response}\rangle$ 格式的高质量数据继续训练，使模型学会以\textbf{助手}角色按指令格式输出的过程。SFT 的损失函数与预训练相同——next-token cross-entropy，但\textbf{仅对助手回复部分计算}。
+\end{definition}
+
+\subsection{Base Model 为什么``不好用''}
+
+Base model 被训练去\textbf{续写下一个 token}。给它 ``你好，帮我写封邮件'' 这样的 prompt，它可能：
+\begin{itemize}
+    \item 续写成 ``\ldots 的教程''（以为你在问邮件教程）；
+    \item 续写成 ``你好，帮我写封邮件。你好，帮我写封\ldots''（进入重复循环）；
+    \item 续写成一段\emph{关于}邮件写作的百科文章。
+\end{itemize}
+Base model \textbf{不知道``这是个请求''}——它只在做 next-token 预测。要让它当助手，必须告诉它``这种格式的输入，应该这样回''——这就是 SFT。
+
+\subsection{SFT 数据格式：Chat Template}
+
+典型的 SFT 训练样本遵循\vocabterm{Chat Template}{对话模板}格式：
+
+\begin{lstlisting}[language={}]
+<|system|>
+You are a helpful assistant.
+<|user|>
+Summarize this article in three sentences.
+<|assistant|>
+The article discusses ...
+<|end|>
+\end{lstlisting}
+
+关键细节：
+\begin{itemize}
+    \item \textbf{角色标签}（\texttt{<|system|>}, \texttt{<|user|>}, \texttt{<|assistant|>}）用特殊 token 标记；
+    \item \textbf{Loss 只对 assistant 回复计算}——user 和 system 部分的 loss 被 mask 掉（不反传梯度）；
+    \item 每个模型家族有自己的 chat template（LLaMA-3 / Qwen / ChatML 等格式略有不同）。
+\end{itemize}
+
+\subsection{SFT 的数学}
+
+SFT 的损失函数和预训练一样——next-token cross-entropy：
+\[
+\mathcal{L}_{\text{SFT}}(\theta) = -\sum_{t \in \text{assistant tokens}} \log \pi_\theta(y_t \mid y_{<t}, x).
+\]
+\textbf{只有训练信号的``范围''变了}：预训练对所有 token 都算 loss；SFT 只对\emph{助手回复部分}算。这就是为什么 SFT 被称为``指令微调''——\textbf{学会的是模式（格式），不是知识}。知识来自预训练。
+
+\subsection{LIMA 的 Superficial Alignment Hypothesis}
+
+\begin{keypoint}
+Zhou et al.\ (NeurIPS 2023) 的 LIMA 实验：用\textbf{仅 1000 条}精心挑选的高质量 SFT 数据训练 LLaMA 65B，效果\textbf{媲美}用 100 万条数据训练的版本。这支持\textbf{Superficial Alignment Hypothesis}：Base model 已经拥有几乎所有知识和能力；SFT 只是``唤醒''它们以特定格式输出。
+\end{keypoint}
+
+实践意义：
+\begin{itemize}
+    \item 数据\emph{质量} $\gg$ 数据\emph{数量}；
+    \item 精心写 $\sim$1K 条 vs 用 GPT-4 合成几万条——前者常常更好；
+    \item DeepSeek、Qwen 发布的 SFT 数据有 1$\sim$5M 条，是因为工业界没有足够时间逐条精挑。
+\end{itemize}
+
+\subsection{Alignment Tax / \cn{对齐税}}
+
+SFT 后 Base model 会\textbf{失去}一些能力：
+\begin{itemize}
+    \item 原本会做的任务（代码补全、自由续写）退化；
+    \item 输出风格趋同（都变得``像 ChatGPT''）；
+    \item 某些 benchmark 分数下降（MMLU / HumanEval 典型 1$\sim$3 分）。
+\end{itemize}
+这叫\vocabterm{Alignment Tax}{对齐税}。
+
+\begin{warningbox}[SFT 只是第一步]
+SFT 能教模型``怎么回答''，但不能教它``哪个回答更好''。要让模型区分回答质量，需要引入\textbf{偏好信号}——这就是 RLHF / DPO 的动机。
+\end{warningbox}
+
+\begin{example}{SFT 的 Loss Masking}{ch11:ex:sft-mask}
+考虑一条训练样本，token 序列为：
+
+\texttt{<|system|> You are helpful. <|user|> Hi <|assistant|> Hello! <|end|>}
+
+假设各部分的 token 数为：system 部分 4 个 token，user 部分 2 个 token，assistant 部分 2 个 token。SFT 的 loss 是：
+\[
+\mathcal{L} = -\frac{1}{2}\big[\log \pi_\theta(\text{``Hello''} \mid \text{context}) + \log \pi_\theta(\text{``!''} \mid \text{context, ``Hello''})\big]
+\]
+前 6 个 token 的 loss 被 mask 掉。这确保模型学习的是\emph{如何回答}，而不是\emph{如何提问}。
+\end{example}
+
+\begin{exercise}{SFT 基础}{ch11:exer:sft}
+解释以下问题：
+\begin{enumerate}
+    \item 如果 SFT 时不做 loss masking（对所有 token 都计算 loss），模型可能学到什么不期望的行为？
+    \item Superficial Alignment Hypothesis 的一个推论是：SFT 不应该训练太多 epoch。为什么？
+    \item 如何衡量 alignment tax 的大小？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item 不做 masking 时，模型会同时学习生成用户输入——它可能学成一个``问题生成器''而非``回答生成器''。
+    \item 如果 SFT 只是``唤醒''格式而非注入知识，过多 epoch 会导致模型过拟合到 SFT 数据的表面模式，反而``忘记''预训练学到的知识（catastrophic forgetting）。实践中 1--3 epoch 通常就够了。
+    \item 在 SFT 前后分别跑 MMLU、HumanEval、GSM8K 等 benchmark，比较分数差异。典型的 alignment tax 约 1--3 分下降。
+\end{enumerate}
+\end{solution}
+
+% ── TikZ 图 1：Post-training 三阶段流水线 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    stage/.style={rectangle, rounded corners=6pt, draw=#1, fill=#1, fill opacity=0.2, text opacity=1,
+        minimum width=3.8cm, minimum height=1.6cm, font=\small\bfseries,
+        text=textmain, align=center},
+    stage/.default=defblue,
+    arr/.style={-Stealth, thick, draw=textmuted!60},
+    lbl/.style={font=\scriptsize, color=textmuted, align=center}
+]
+
+% Stages
+\node[stage=defblue] (pretrain) at (0,0) {Base Model\\$\pi_{\text{base}}$};
+\node[stage=thmgreen] (sft) at (5,0) {SFT\\$\pi_{\text{SFT}}$};
+\node[stage=exorange] (rlhf) at (10,0) {RLHF / DPO\\$\pi^*$};
+
+% Arrows
+\draw[arr] (pretrain) -- (sft) node[midway, above, lbl] {$\text{(instruction, response)}$\\$\text{pairs}$};
+\draw[arr] (sft) -- (rlhf) node[midway, above, lbl] {$\text{preference data}$\\$(y_w, y_l)$};
+
+% Labels below
+\node[lbl, below=6pt of pretrain] {Next-token prediction\\on web-scale data};
+\node[lbl, below=6pt of sft] {Next-token prediction\\on chat-format data};
+\node[lbl, below=6pt of rlhf] {$\text{Reward maximization}$\\$\text{+ KL constraint}$};
+
+\end{tikzpicture}
+\caption{Post-training 对齐的三阶段流水线：从 Base Model 到最终对齐的 policy。}
+\label{fig:ch11:pipeline}
+\end{figure}
+
+
+% ============================================================
+\section{Policy Gradients / \cn{策略梯度}}
+\label{sec:ch11-pg}
+% ============================================================
+
+\begin{definition}{Policy Gradient / 策略梯度}{ch11:def:pg}
+\vocabterm{Policy Gradient}{策略梯度}是一类直接对策略参数 $\theta$ 求目标函数 $J(\theta) = \E_{\tau \sim \pi_\theta}[R(\tau)]$ 的梯度并进行梯度上升的强化学习方法。在 LLM 语境中，策略 $\pi_\theta$ 就是语言模型本身。
+\end{definition}
+
+\subsection{符号约定}
+
+在 LLM 的 RL 设定中，我们约定：
+\begin{itemize}
+    \item \textbf{Action} $a_t \in \mathcal{V}$：时间步 $t$ 生成的下一个 token；
+    \item \textbf{State} $s_t$：时间步 $t$ 时的文本前缀 $(s_0, a_0, \ldots, a_{t-1})$；
+    \item $a_t \sim \pi_\theta(\cdot \mid s_t)$：LM policy 在状态 $s_t$ 下采样动作 $a_t$；
+    \item $s_0 \sim p_0$：从 prompt 分布中采样初始状态；
+    \item $\tau$：一条\vocabterm{trajectory}{轨迹}（rollout / episode），即完整的一次生成序列；
+    \item $R(\tau)$：轨迹 $\tau$ 的奖励。
+\end{itemize}
+
+\subsection{目标函数}
+
+目标是最大化期望回报：
+\[
+J(\theta) = \E_{\tau \sim \pi_\theta}\!\big[R(\tau)\big]
+\]
+通过梯度上升更新参数：$\theta_{k+1} = \theta_k + \alpha \nabla_\theta J(\theta_k)$。
+
+\subsection{REINFORCE / Vanilla Policy Gradient}
+
+\begin{theorem}{Policy Gradient Theorem / 策略梯度定理}{ch11:thm:pg}
+目标函数 $J(\theta) = \E_{\tau \sim \pi_\theta}[R(\tau)]$ 的梯度可以写成：
+\[
+\nabla_\theta J(\theta) = \E_{\tau \sim \pi_\theta}\!\left[\sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, R(\tau)\right]
+\]
+这就是\vocabterm{REINFORCE}{REINFORCE 算法}（Williams, 1992），也称\vocabterm{Vanilla Policy Gradient}{原始策略梯度}。
+\end{theorem}
+
+\begin{remark}
+直觉上，REINFORCE 和 SFT 的更新形式非常相似——都是对 $\log \pi_\theta(a_t \mid s_t)$ 求梯度。区别在于：
+\begin{itemize}
+    \item SFT 的数据来自\emph{固定}的高质量数据集，每个样本的``权重''都是 1；
+    \item REINFORCE 的数据是从\emph{当前策略} $\pi_\theta$ 中采样的，每条轨迹被 $R(\tau)$ 加权。
+\end{itemize}
+如果 $R(\tau)$ 为正，则增大轨迹中每个 token 的概率；如果为负，则减小。$|R(\tau)|$ 越大，步长越大。
+\end{remark}
+
+% ── TikZ 图 2：策略梯度直觉图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    response/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1, fill opacity=0.2, text opacity=1,
+        minimum width=2.5cm, minimum height=0.9cm, font=\small, text=textmain, align=center},
+    arr/.style={-Stealth, thick, draw=#1},
+]
+
+% Prompt
+\node[rectangle, rounded corners=4pt, draw=defblue, fill=lightblue,
+    minimum width=2.5cm, minimum height=0.9cm, font=\small\bfseries, text=defblue]
+    (prompt) at (0, 0) {Prompt $x$};
+
+% Responses
+\node[response=thmgreen] (y1) at (5, 1.8) {Response $y_1$};
+\node[response=thmgreen] (y2) at (5, 0.6) {Response $y_2$};
+\node[response=redprimary] (y3) at (5, -0.6) {Response $y_3$};
+\node[response=redprimary] (y4) at (5, -1.8) {Response $y_4$};
+
+% Arrows from prompt
+\draw[arr=textmuted!50] (prompt.east) -- (y1.west);
+\draw[arr=textmuted!50] (prompt.east) -- (y2.west);
+\draw[arr=textmuted!50] (prompt.east) -- (y3.west);
+\draw[arr=textmuted!50] (prompt.east) -- (y4.west);
+
+% Policy label
+\node[font=\scriptsize, color=textmuted] at (2.5, 1.2) {$\pi_\theta(\cdot \mid x)$};
+
+% Rewards
+\node[font=\small\bfseries, color=thmgreen] (r1) at (8, 1.8) {$R = +3$};
+\node[font=\small\bfseries, color=thmgreen!70] (r2) at (8, 0.6) {$R = +1$};
+\node[font=\small\bfseries, color=redprimary!70] (r3) at (8, -0.6) {$R = -1$};
+\node[font=\small\bfseries, color=redprimary] (r4) at (8, -1.8) {$R = -2$};
+
+% Effect arrows
+\draw[arr=thmgreen, line width=2pt] (r1.east) -- ++(1.2,0) node[right, font=\scriptsize, color=thmgreen] {$\uparrow\uparrow\uparrow \;\pi(y_1)$};
+\draw[arr=thmgreen!70, line width=1pt] (r2.east) -- ++(0.8,0) node[right, font=\scriptsize, color=thmgreen!70] {$\uparrow \;\pi(y_2)$};
+\draw[arr=redprimary!70, line width=1pt] (r3.east) -- ++(0.8,0) node[right, font=\scriptsize, color=redprimary!70] {$\downarrow \;\pi(y_3)$};
+\draw[arr=redprimary, line width=2pt] (r4.east) -- ++(1.2,0) node[right, font=\scriptsize, color=redprimary] {$\downarrow\downarrow \;\pi(y_4)$};
+
+\end{tikzpicture}
+\caption{策略梯度的直觉：对同一个 prompt 采样多条回复，奖励高的回复被强化（概率增大），奖励低的被抑制。}
+\label{fig:ch11:pg-intuition}
+\end{figure}
+
+\subsubsection{推导：Log-Derivative Trick}
+
+\begin{align*}
+\nabla_\theta J(\theta) &= \nabla_\theta \E_{\tau \sim \pi_\theta}[R(\tau)] \\
+&= \nabla_\theta \sum_\tau P(\tau \mid \theta) \, R(\tau) \\
+&= \sum_\tau \nabla_\theta P(\tau \mid \theta) \, R(\tau) \\
+&= \sum_\tau P(\tau \mid \theta) \, \nabla_\theta \log P(\tau \mid \theta) \, R(\tau) \quad \text{（log-derivative trick: } \nabla P = P \, \nabla \log P\text{）} \\
+&= \E_{\tau \sim \pi_\theta}\!\big[\nabla_\theta \log P(\tau \mid \theta) \, R(\tau)\big]
+\end{align*}
+由于 $P(\tau \mid \theta) = p(s_0) \prod_{t=0}^{T} \pi_\theta(a_t \mid s_t)$，取 log 后环境动力学 $p(s_0)$ 与 $\theta$ 无关，因此：
+\[
+\nabla_\theta \log P(\tau \mid \theta) = \sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t)
+\]
+
+在实践中，用 $N$ 条 rollout 估计梯度：
+\[
+\hat{g} = \frac{1}{N} \sum_{i=1}^{N} \sum_{t=0}^{T} \nabla_\theta \log \pi_\theta\!\big(a_t^{(i)} \mid s_t^{(i)}\big) \, R\!\big(\tau^{(i)}\big)
+\]
+
+\begin{warningbox}[Policy Gradient ``Loss'' 不是真正的 Loss]
+代码中常写的 \texttt{pg\_loss}：
+\[
+L(\theta) = \frac{1}{N}\sum_{i=1}^{N}\sum_{t=0}^{T} \log \pi_\theta\!\big(a_t^{(i)} \mid s_t^{(i)}\big) \, R\!\big(\tau^{(i)}\big)
+\]
+并\textbf{不是}传统意义的损失函数——$L(\theta)$ 的值并不反映策略好坏，它只是一个构造出来使 \texttt{loss.backward()} 能产生正确梯度的标量。并且没有固定的目标，因为数据来自当前策略。
+\end{warningbox}
+
+\subsection{Baselined Policy Gradient / \cn{带基线的策略梯度}}
+
+\subsubsection{高方差问题}
+
+Vanilla policy gradient 的一个严重问题是\textbf{高方差}。考虑一个``简单''的 prompt，所有回复都能得到正奖励：
+\begin{itemize}
+    \item 没有 baseline 时，所有回复（包括坏的）的概率都被增大；
+    \item 虽然长期平均是对的，但单次更新非常嘈杂。
+\end{itemize}
+
+\begin{definition}{Baselined Policy Gradient / 带基线的策略梯度}{ch11:def:baseline}
+在策略梯度中引入一个\vocabterm{Baseline}{基线}函数 $b(s_t)$，将奖励替换为 $R(\tau) - b(s_t)$：
+\[
+\nabla_\theta J(\theta) = \E_{\tau \sim \pi_\theta}\!\left[\sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t) \big(R(\tau) - b(s_t)\big)\right]
+\]
+只要 $b(s_t)$ 仅依赖于状态 $s_t$（不依赖于动作 $a_t$），就\textbf{不会引入偏差}。
+\end{definition}
+
+\subsubsection{无偏性证明}
+
+我们需要证明 baseline 引入的额外项 $B$ 的期望为零：
+\[
+B = \E_{\tau \sim \pi_\theta}\!\left[\sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, b(s_t)\right]
+\]
+
+对每个时间步 $t$，将关于轨迹的期望分解为关于 $(s_t, a_t)$ 的期望，再分离 $a_t$ 条件于 $s_t$：
+
+\begin{align*}
+\E_{a_t \mid s_t}\!\big[\nabla_\theta \log \pi_\theta(a_t \mid s_t) \, b(s_t)\big]
+&= b(s_t) \sum_{a_t} \pi_\theta(a_t \mid s_t) \, \nabla_\theta \log \pi_\theta(a_t \mid s_t) \\
+&= b(s_t) \sum_{a_t} \nabla_\theta \pi_\theta(a_t \mid s_t) \quad \text{（log-derivative trick 逆向）} \\
+&= b(s_t) \, \nabla_\theta \underbrace{\sum_{a_t} \pi_\theta(a_t \mid s_t)}_{=1} \\
+&= b(s_t) \cdot 0 = 0
+\end{align*}
+
+关键之处：$b(s_t)$ 能被提到 $a_t$ 的期望之外，\emph{正是因为}它不依赖于 $a_t$。
+
+\subsubsection{价值函数作为 Baseline}
+
+\begin{definition}{Value Function / 价值函数}{ch11:def:value}
+\vocabterm{Value Function}{价值函数} $V^\pi(s_t) = \E_{\tau \sim \pi}[R(\tau) \mid s_t]$ 是在状态 $s_t$ 下，按策略 $\pi$ 继续行动的期望回报。在实践中用一个可学习的网络 $V_\psi(s_t)$ 来近似。
+\end{definition}
+
+使用价值函数作为 baseline：
+\[
+\nabla_\theta J(\theta) = \E_{\tau \sim \pi_\theta}\!\left[\sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t) \underbrace{\big(R(\tau) - V_\psi(s_t)\big)}_{\text{advantage estimate }\hat{A}_t}\right]
+\]
+
+这里 $R(\tau) - V_\psi(s_t)$ 是\vocabterm{Advantage Function}{优势函数}的\vocabterm{Monte Carlo Estimate}{蒙特卡洛估计}——用单条轨迹的实际回报 $R(\tau)$ 代替 $Q^\pi(s_t, a_t)$ 的真实期望值：
+
+\begin{definition}{Advantage Function / 优势函数}{ch11:def:advantage}
+\vocabterm{Advantage Function}{优势函数}定义为：
+\[
+A^\pi(s, a) = Q^\pi(s, a) - V^\pi(s)
+\]
+其中 \vocabterm{Q Function}{Q 函数} $Q^\pi(s, a) = \E[R(\tau) \mid s_t = s, a_t = a]$  是选了特定动作后的期望回报，$V^\pi(s) = \E_{a \sim \pi(\cdot \mid s)}[Q^\pi(s, a)] = \sum_a \pi(a \mid s) \, Q^\pi(s, a)$ 是价值函数（在此状态下对所有动作的期望回报）。
+
+优势函数衡量的是：\textbf{动作 $a$ 比``从状态 $s$ 出发的平均水平''好多少}。正优势意味着该 token 比预期好，负优势意味着比预期差。
+\end{definition}
+
+\begin{remark}
+在 LLM 的语境中，$R(\tau) - V_\psi(s_t)$ 的信号是：\textbf{最终奖励是否超过了在当前文本前缀下的预期}？一个把``看起来要失败''的回复（$V_\psi(s_t)$ 小）扭转成好结果（$R(\tau)$ 大）的 token，会得到更多的``信用''。
+\end{remark}
+
+\subsection{Off-Policy Policy Gradient / \cn{离策略策略梯度}}
+
+On-policy 策略梯度的问题：每一步梯度更新都需要从\emph{当前} $\pi_\theta$ 重新采样，即使策略变化很小，代价也很高。
+
+在\vocabterm{Off-Policy}{离策略}学习中，我们用\emph{旧版本}策略 $\pi_{\theta_{\text{old}}}$ 的 rollout 来优化当前策略 $\pi_\theta$：
+
+\begin{definition}{Surrogate Objective / 代理目标}{ch11:def:surrogate}
+\vocabterm{Surrogate Objective}{代理目标}用重要性采样比率 $r_t = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}$ 修正分布偏差：
+\[
+\mathcal{J}^{\text{surrogate}}(\theta) = \E_{\tau \sim \pi_{\theta_{\text{old}}}}\!\left[\sum_{t=0}^{T} r_t \, A_t\right]
+\]
+其中 $r_t$ 是\vocabterm{Importance Sampling}{重要性采样}风格的重加权项。
+\end{definition}
+
+\begin{remark}
+严格的离策略估计应该用轨迹级别的重要性权重 $\prod_{t} r_t$，但这个乘积方差极大。代理目标将乘积替换为逐 token 的求和，牺牲了无偏性，换取了可用的方差。PPO 在此基础上进一步加入裁剪以保持稳定。
+\end{remark}
+
+\subsubsection{重要性采样回顾}
+
+\vocabterm{Importance Sampling}{重要性采样}的基本思想：如果我们想计算 $\E_{x \sim p}[f(x)]$ 但只有来自分布 $q$ 的样本，可以改写为：
+\[
+\E_{x \sim p}\!\big[f(x)\big] = \E_{x \sim q}\!\left[\frac{p(x)}{q(x)} f(x)\right]
+\]
+直觉：如果某个 $x$ 在 $p$ 下比 $q$ 下更可能出现，则该样本的贡献应该被放大，反之亦然。
+
+在策略梯度中，$p = \pi_\theta$（当前策略），$q = \pi_{\theta_{\text{old}}}$（旧策略），$f$ 对应奖励加权的梯度。代理目标的离策略梯度为：
+\[
+\hat{g}_{\text{off-policy}} = \frac{1}{N}\sum_{i=1}^{N}\sum_{t=0}^{T} \frac{\pi_\theta\!\big(a_t^{(i)} \mid s_t^{(i)}\big)}{\pi_{\theta_{\text{old}}}\!\big(a_t^{(i)} \mid s_t^{(i)}\big)} \nabla_\theta \log \pi_\theta\!\big(a_t^{(i)} \mid s_t^{(i)}\big) \, R\!\big(\tau^{(i)}\big)
+\]
+
+\begin{warningbox}[真正的离策略 vs 代理目标]
+\textbf{真正的}离策略估计需要整条轨迹的重要性权重乘积 $\prod_{t=1}^{T} r_t$，但当 $T$ 较大时（LLM 生成数百个 token），这个乘积的方差呈指数增长，在实践中完全不可用。代理目标 $\mathcal{J}^{\text{surrogate}}$ 用逐 token 的 $r_t$ 替代乘积，是一种有效但有偏的近似。
+\end{warningbox}
+
+
+% ============================================================
+\section{Proximal Policy Optimization (PPO) / \cn{近端策略优化}}
+\label{sec:ch11-ppo}
+% ============================================================
+
+\begin{definition}{PPO Clipped Objective / PPO 裁剪目标}{ch11:def:ppo}
+\vocabterm{PPO}{近端策略优化}（Schulman et al., 2017）在代理目标的基础上引入裁剪机制，防止策略更新过大：
+\[
+\mathcal{J}^{\text{CLIP}}(\theta) = \E_{\tau \sim \pi_{\theta_{\text{old}}}}\!\left[\sum_{t=0}^{T} \min\!\big(r_t A_t, \; \operatorname{clip}(r_t, 1-\epsilon, 1+\epsilon) \, A_t\big)\right]
+\]
+其中 $\epsilon$ 是裁剪范围（通常 $\epsilon = 0.2$），$r_t = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}$。
+\end{definition}
+
+\subsection{裁剪机制的四种情形}
+
+PPO 的核心洞察：当策略已经大幅偏离旧策略时，停止继续推动。$\min$ 操作在四种情形下有不同行为：
+
+% ── TikZ 图 3：PPO 裁剪函数图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=12cm, height=7cm,
+    xlabel={$r_t = \pi_\theta / \pi_{\theta_{\text{old}}}$},
+    ylabel={$\text{Objective}$},
+    xmin=0, xmax=2.5,
+    ymin=-2.5, ymax=2.5,
+    legend pos=north west,
+    legend style={font=\small},
+    grid=major,
+    grid style={draw=borderwarm!50},
+    axis lines=middle,
+    every axis x label/.style={at={(ticklabel* cs:1.0)}, anchor=west, font=\small},
+    every axis y label/.style={at={(ticklabel* cs:1.0)}, anchor=south, font=\small},
+]
+
+% A > 0 case: unclipped
+\addplot[domain=0:2.5, samples=100, thick, defblue, dashed] {x * 1};
+\addlegendentry{$r_t A_t$ ($A_t = 1$)}
+
+% A > 0 case: clipped
+\addplot[domain=0:0.8, samples=20, thick, thmgreen] {x * 1};
+\addplot[domain=0.8:1.2, samples=20, thick, thmgreen] {x * 1};
+\addplot[domain=1.2:2.5, samples=20, thick, thmgreen] {1.2 * 1};
+\addlegendentry{$\min(r_t A_t, \text{clip} \cdot A_t)$, $A_t>0$}
+
+% A < 0 case: unclipped
+\addplot[domain=0:2.5, samples=100, thick, redprimary, dashed] {x * (-1)};
+\addlegendentry{$r_t A_t$ ($A_t = -1$)}
+
+% A < 0 case: clipped
+\addplot[domain=0:0.8, samples=20, thick, exorange] {0.8 * (-1)};
+\addplot[domain=0.8:1.2, samples=20, thick, exorange] {x * (-1)};
+\addplot[domain=1.2:2.5, samples=20, thick, exorange] {x * (-1)};
+\addlegendentry{$\min(r_t A_t, \text{clip} \cdot A_t)$, $A_t<0$}
+
+% Epsilon boundaries
+\draw[dashed, textmuted, thin] (axis cs:0.8,-2.5) -- (axis cs:0.8,2.5);
+\draw[dashed, textmuted, thin] (axis cs:1.2,-2.5) -- (axis cs:1.2,2.5);
+\node[font=\scriptsize, color=textmuted] at (axis cs:0.8,2.3) {$1-\epsilon$};
+\node[font=\scriptsize, color=textmuted] at (axis cs:1.2,2.3) {$1+\epsilon$};
+
+\end{axis}
+\end{tikzpicture}
+\caption{PPO 裁剪目标函数。实线为 $\min$ 后的有效目标：当 $A_t > 0$ 时，$r_t$ 超过 $1+\epsilon$ 后目标被截断（停止推高好 token 的概率）；当 $A_t < 0$ 时，$r_t$ 低于 $1-\epsilon$ 后目标被截断（停止推低坏 token 的概率）。}
+\label{fig:ch11:ppo-clip}
+\end{figure}
+
+四种情形的详细分析：
+
+\begin{enumerate}
+    \item \textbf{$r_t > 1+\epsilon$ 且 $A_t > 0$}：使用 $(1+\epsilon) A_t$。梯度为零——已经充分增大了好 token 的概率，停止继续推高。
+    \item \textbf{$r_t < 1-\epsilon$ 且 $A_t < 0$}：使用 $(1-\epsilon) A_t$。梯度为零——已经充分降低了坏 token 的概率，停止继续打压。
+    \item \textbf{$r_t > 1+\epsilon$ 且 $A_t < 0$}：使用 $r_t A_t$（\emph{不裁剪}）。坏 token 的概率被抬高了？继续修正，让它降回来。
+    \item \textbf{$r_t < 1-\epsilon$ 且 $A_t > 0$}：使用 $r_t A_t$（\emph{不裁剪}）。好 token 的概率被压低了？继续修正，让它升回来。
+\end{enumerate}
+
+\begin{keypoint}
+裁剪是\textbf{不对称}的：它只在策略\emph{已经朝优势方向移动过多}时激活，但\textbf{不阻止}纠正错误。这让 PPO 既保守又不僵化。
+\end{keypoint}
+
+\subsection{PPO 算法流程}
+
+PPO 的训练循环：
+\begin{enumerate}
+    \item 用当前策略 $\pi_\theta$ 收集一批轨迹 $\{\tau^{(i)}\}$；
+    \item 计算每个 token 的优势 $\hat{A}_t$（需要价值网络 $V_\psi$）；
+    \item 在同一批数据上取\textbf{多个梯度步}，使用裁剪目标 $\mathcal{J}^{\text{CLIP}}$；
+    \item 同时更新价值网络 $V_\psi$（最小化 $\|V_\psi(s_t) - R(\tau)\|^2$）；
+    \item 重复。
+\end{enumerate}
+
+\begin{warningbox}[PPO 的工程复杂度]
+PPO 需要同时维护 4 个模型/副本：当前策略 $\pi_\theta$、旧策略 $\pi_{\theta_{\text{old}}}$、价值网络 $V_\psi$、参考策略 $\pi_{\text{ref}}$（用于 RLHF 中的 KL 惩罚）。这是 PPO 在 LLM 领域被 DPO/GRPO 替代的重要原因之一。
+\end{warningbox}
+
+
+% ============================================================
+\section{RLHF / \cn{基于人类反馈的强化学习}}
+\label{sec:ch11-rlhf}
+% ============================================================
+
+\begin{definition}{RLHF / 基于人类反馈的强化学习}{ch11:def:rlhf}
+\vocabterm{RLHF}{基于人类反馈的强化学习}（Reinforcement Learning from Human Feedback）是一套通过人类偏好数据训练语言模型的方法，包含三个阶段：(1) 收集偏好数据；(2) 训练奖励模型 RM；(3) 用 PPO 优化策略。其目标函数为：
+\[
+\mathcal{J}^{\text{RLHF}}(\theta) = \E_{\tau \sim \pi_\theta}\!\big[R(\tau)\big] - \beta \, D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})
+\]
+其中 $\beta$ 控制 KL 惩罚的强度，$\pi_{\text{ref}}$ 通常是 SFT 后的模型。
+\end{definition}
+
+\subsection{为什么需要偏好数据}
+
+理想方案是让标注者给每个回答打 1--10 分。但这有严重问题：
+\begin{itemize}
+    \item 不同标注者的``7 分''标准不一致（有人严有人宽）；
+    \item 同一个标注者不同时间不稳定；
+    \item 数字打分的方差很大、信号很弱。
+\end{itemize}
+
+\textbf{偏好比较}（A vs B，选一个更好）则信号干净、人类判断一致性高、可通过 Bradley-Terry 模型转回``绝对 reward''。
+
+\subsection{偏好数据的工程流程}
+
+\begin{enumerate}
+    \item 准备多样化的 prompt 集；
+    \item 用当前 policy（通常是 SFT 后的模型）对每个 prompt 采样 $k$ 个回答（典型 $k = 4 \sim 8$）；
+    \item 人类标注者对回答对 $(y_a, y_b)$ 打偏好标签：``a 更好 / b 更好 / 平手''；
+    \item 形成三元组 $(x, y_w, y_l)$，其中 $w$ = winner, $l$ = loser；
+    \item 典型规模：几万到几十万对。
+\end{enumerate}
+
+\subsection{Bradley-Terry 模型：从偏好到 Reward}
+
+\begin{theorem}{Bradley-Terry Model}{ch11:thm:bt}
+假设每个回答 $y$ 有一个隐性奖励 $r(x, y)$。\vocabterm{Bradley-Terry Model}{Bradley-Terry 模型}假设两个回答的偏好概率由它们的奖励差决定：
+\[
+P(y_w \succ y_l \mid x) = \frac{\exp(r(x, y_w))}{\exp(r(x, y_w)) + \exp(r(x, y_l))} = \sigma\!\big(r(x, y_w) - r(x, y_l)\big)
+\]
+其中 $\sigma$ 是 sigmoid 函数。
+\end{theorem}
+
+% ── TikZ 图 4：奖励模型训练图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    box/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1, fill opacity=0.2, text opacity=1,
+        minimum width=2.8cm, minimum height=1.1cm, font=\small, text=textmain, align=center},
+    box/.default=defblue,
+    arr/.style={-Stealth, thick, draw=textmuted!60},
+    lbl/.style={font=\scriptsize, color=textmuted, align=center}
+]
+
+% Input
+\node[box=defblue] (prompt) at (0, 0) {Prompt $x$};
+\node[box=thmgreen] (yw) at (4, 1.2) {Winner $y_w$};
+\node[box=redprimary] (yl) at (4, -1.2) {Loser $y_l$};
+
+% RM
+\node[box=vocabpurple, minimum width=3.5cm] (rm) at (8.5, 0) {Reward Model\\$r_\varphi(x, y)$};
+
+% Scores
+\node[font=\small\bfseries, color=thmgreen] (rw) at (12, 1.2) {$r(x, y_w)$};
+\node[font=\small\bfseries, color=redprimary] (rl) at (12, -1.2) {$r(x, y_l)$};
+
+% Loss
+\node[box=exorange, minimum width=4cm] (loss) at (12, -3) {$\mathcal{L} = -\log \sigma\!\big(r(y_w) - r(y_l)\big)$};
+
+% Arrows
+\draw[arr] (prompt) -- (yw);
+\draw[arr] (prompt) -- (yl);
+\draw[arr] (yw) -- (rm);
+\draw[arr] (yl) -- (rm);
+\draw[arr] (rm) -- (rw);
+\draw[arr] (rm) -- (rl);
+\draw[arr] (rw) -- (loss);
+\draw[arr] (rl) -- (loss);
+
+% Label
+\node[lbl, above=3pt of rm] {LM + $\text{classification head}$};
+
+\end{tikzpicture}
+\caption{奖励模型（Reward Model）的训练：用 Bradley-Terry 损失将人类偏好转化为可微的标量 reward。}
+\label{fig:ch11:rm-training}
+\end{figure}
+
+奖励模型训练的损失函数：
+\[
+\mathcal{L}_{\text{RM}}(\varphi) = -\E_{(x, y_w, y_l)}\!\left[\log \sigma\!\big(r_\varphi(x, y_w) - r_\varphi(x, y_l)\big)\right]
+\]
+这就是以 $y = 1$（winner 总是 ``正确答案''）为标签的 binary cross-entropy loss。
+
+\begin{remark}
+奖励模型通常以 SFT 模型为初始化，移除最后的 LM head，替换为一个\textbf{标量输出头}（将最后一个 token 的隐状态映射为一个实数）。
+\end{remark}
+
+\subsection{KL 惩罚与 Reward Hacking}
+
+RLHF 目标中的 KL 散度惩罚 $-\beta \, D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ 至关重要。如果没有它，策略会找到 RM 的\textbf{盲区}——产生``RM 打高分但实际很差''的输出。这种现象叫\vocabterm{Reward Hacking}{奖励黑入}。
+
+在实践中，KL 散度不是作为一个全局正则项来计算的，而是按 token 计算并折入逐 token 的 reward（称为 per-token KL penalty）：
+\[
+\tilde{r}_t = r(x, y) \cdot \mathbf{1}[t = T] - \beta \log \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\text{ref}}(a_t \mid s_t)}
+\]
+
+% ── TikZ 图 5：RLHF 完整流水线图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    phase/.style={rectangle, rounded corners=6pt, draw=#1, fill=#1, fill opacity=0.2, text opacity=1,
+        minimum width=3cm, minimum height=1.4cm, font=\small\bfseries,
+        text=textmain, align=center},
+    phase/.default=defblue,
+    arr/.style={-Stealth, thick, draw=textmuted!60},
+    lbl/.style={font=\scriptsize, color=textmuted, align=center},
+    data/.style={rectangle, rounded corners=3pt, draw=borderwarm, fill=bgcard,
+        minimum width=2.2cm, minimum height=0.8cm, font=\scriptsize, text=textmuted, align=center}
+]
+
+% Phase 1
+\node[phase=defblue] (phase1) at (0, 0) {Phase 1\\SFT};
+\node[data, below=8pt of phase1] (d1) {$(x, y)$ pairs};
+
+% Phase 2
+\node[phase=vocabpurple] (phase2) at (5, 0) {Phase 2\\$\text{Train RM}$};
+\node[data, below=8pt of phase2] (d2) {$(x, y_w, y_l)$ triples};
+
+% Phase 3
+\node[phase=exorange] (phase3) at (10, 0) {Phase 3\\PPO};
+\node[data, below=8pt of phase3] (d3) {Prompts only};
+
+% Arrows
+\draw[arr] (phase1) -- (phase2) node[midway, above, lbl] {$\pi_{\text{SFT}}$ as\\init for RM};
+\draw[arr] (phase2) -- (phase3) node[midway, above, lbl] {$r_\varphi$ frozen\\as reward};
+
+% Output
+\node[phase=thmgreen, minimum width=2.5cm] (output) at (10, -2.8) {$\pi^*$\\$\text{Aligned Model}$};
+\draw[arr] (phase3) -- (output);
+
+% KL reference
+\draw[arr, dashed, defblue] (phase1.south) -- ++(0,-1.6) -| (phase3.south west) node[near start, right, lbl] {$\pi_{\text{ref}}$ for\\KL penalty};
+
+% Human annotation
+\node[data, above=8pt of phase2] (human) {Human annotators};
+\draw[arr, dashed] (human) -- (phase2);
+
+\end{tikzpicture}
+\caption{RLHF 的完整三阶段流水线：SFT $\to$ 训练 RM $\to$ PPO 优化。SFT 模型同时作为 RM 的初始化和 PPO 的 KL 参考。}
+\label{fig:ch11:rlhf-pipeline}
+\end{figure}
+
+\begin{warningbox}[Reward Hacking 的具体表现]
+没有 KL 惩罚时，策略可能学到以下``hack''：
+\begin{itemize}
+    \item \textbf{长度 hack}：RM 偏好长回复，策略输出越来越长的重复内容；
+    \item \textbf{格式 hack}：RM 偏好 Markdown 列表格式，策略所有回复都变成列表；
+    \item \textbf{sycophancy}（谄媚）：RM 偏好``顺着用户说''，策略不再给出诚实但不讨喜的回答；
+    \item \textbf{编造引用}：RM 偏好有引用的回复，策略开始生成不存在的论文。
+\end{itemize}
+这些都是 RM 作为\emph{近似}人类偏好的代理所不可避免的盲区。
+\end{warningbox}
+
+\begin{example}{RLHF 中 KL 惩罚的作用}{ch11:ex:kl}
+假设一个 prompt ``写一首关于春天的诗''。SFT 模型能写出正常的诗，但 RM 学到了``长诗得分更高''（因为标注者有长度偏好）。
+
+\textbf{无 KL 惩罚}：策略学会输出超长的、重复的``诗''来骗取高 reward——这就是 reward hacking。
+
+\textbf{有 KL 惩罚}（$\beta = 0.1$）：策略偏离 SFT 模型太远时被惩罚，被迫在``获取更高 reward''和``保持合理输出''之间平衡。
+\end{example}
+
+
+% ============================================================
+\section{GRPO / \cn{群组相对策略优化}}
+\label{sec:ch11-grpo}
+% ============================================================
+
+\begin{definition}{GRPO / 群组相对策略优化}{ch11:def:grpo}
+\vocabterm{Group Relative Policy Optimization (GRPO)}{群组相对策略优化}（Shao et al., 2024; DeepSeek-R1）是一种无需价值网络的策略优化方法。核心思想：对每个 prompt 采样一组 $G$ 个回复，用\textbf{组内归一化的奖励}作为优势估计，替代 PPO 中需要学习的价值网络。
+\end{definition}
+
+\subsection{动机：去掉价值网络}
+
+PPO 需要训练一个和 policy 同等规模的\vocabterm{Value Network}{价值网络} $V_\psi$ 来估计 baseline，这带来：
+\begin{itemize}
+    \item 双倍的显存占用；
+    \item 额外的训练复杂度；
+    \item 价值网络本身的估计误差会传播到策略更新中。
+\end{itemize}
+
+GRPO 的解决方案：\textbf{不学习 baseline，直接测量}——对每个 prompt 采样多条回复，用它们的经验统计量代替价值网络。
+
+\subsection{GRPO 的优势估计}
+
+对每个问题 $q$，采样 $G$ 条回复 $\{o^{(i)}\}_{i=1}^{G}$，计算各自的奖励 $r^{(i)} = R(q, o^{(i)})$，然后用\textbf{组内 z-score 归一化}计算优势：
+
+\[
+A^{(i)} = \frac{r^{(i)} - \text{mean}(\mathbf{r})}{\text{std}(\mathbf{r})}
+\]
+
+其中 $\mathbf{r} = \{r^{(1)}, \ldots, r^{(G)}\}$。优势 $A^{(i)}$ 对回复 $o^{(i)}$ 中的\textbf{每个 token 都相同}。
+
+% ── TikZ 图 6：GRPO 采样示意 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    box/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1, fill opacity=0.2, text opacity=1,
+        minimum width=2cm, minimum height=0.7cm, font=\small, text=textmain, align=center},
+    arr/.style={-Stealth, thick, draw=textmuted!40},
+]
+
+% Prompt
+\node[box=defblue, minimum width=2.5cm, font=\small\bfseries] (q) at (0, 0) {Prompt $q$};
+
+% G responses
+\foreach \i/\y/\r/\a/\col in {
+    1/2.4/+1/+0.73/thmgreen,
+    2/1.2/+1/+0.73/thmgreen,
+    3/0.0/0/{-0.55}/textmuted,
+    4/-1.2/-1/{-0.55}/redprimary,
+    5/-2.4/+1/+0.73/thmgreen%
+} {
+    \node[box=\col!60, minimum width=2.2cm] (o\i) at (4, \y) {$o^{(\i)}$};
+    \draw[arr] (q.east) -- (o\i.west);
+    \node[font=\scriptsize, color=\col] at (7.2, \y) {$r^{(\i)} = \r$};
+    \node[font=\scriptsize, color=\col] at (9.8, \y) {$A^{(\i)} = \a$};
+}
+
+% Labels
+\node[font=\scriptsize\bfseries, color=defblue] at (4, 3.3) {$G = 5$ $\text{responses}$};
+\node[font=\scriptsize\bfseries, color=vocabpurple] at (7.2, 3.3) {Reward};
+\node[font=\scriptsize\bfseries, color=vocabpurple] at (9.8, 3.3) {Advantage};
+
+% Normalization arrow
+\draw[decorate, decoration={brace, amplitude=8pt, mirror}, thick, vocabpurple]
+    (8.5, 2.7) -- (8.5, -2.7) node[midway, right=10pt, font=\scriptsize, color=vocabpurple, align=left] {z-score\\$\text{normalize}$};
+
+\end{tikzpicture}
+\caption{GRPO 的采样与优势估计：对每个 prompt 采样 $G$ 条回复，计算奖励后用 z-score 归一化得到优势。}
+\label{fig:ch11:grpo-sampling}
+\end{figure}
+
+\subsection{GRPO 目标函数}
+
+GRPO 在 PPO 的裁剪机制基础上，用组相对优势替代学习的价值函数：
+
+\[
+\mathcal{J}^{\text{GRPO}}(\theta) = \frac{1}{G} \sum_{i=1}^{G} \frac{1}{T} \sum_{t=1}^{T} \min\!\left(r_t \, A^{(i)}, \; \operatorname{clip}(r_t, 1-\epsilon, 1+\epsilon) \, A^{(i)}\right)
+\]
+
+其中 $r_t = \frac{\pi_\theta(o_t \mid s_t)}{\pi_{\theta_{\text{old}}}(o_t \mid s_t)}$ 是 per-token 重要性比率。
+
+\begin{keypoint}
+GRPO 组合了三个核心思想：
+\begin{enumerate}
+    \item \textbf{离策略策略梯度}：用 $\pi_{\theta_{\text{old}}}$ 采样 rollout；
+    \item \textbf{PPO 裁剪}：$\min(r_t A, \operatorname{clip}(r_t, 1-\epsilon, 1+\epsilon) A)$；
+    \item \textbf{组归一化优势}：$A^{(i)} = (r^{(i)} - \text{mean}) / \text{std}$ 替代价值网络。
+\end{enumerate}
+\end{keypoint}
+
+\subsection{GRPO 算法}
+
+\begin{templatebox}[GRPO 训练循环]
+\begin{enumerate}
+    \item 初始化策略 $\pi_\theta \leftarrow \pi_{\theta_{\text{init}}}$；
+    \item \textbf{For each step}：
+    \begin{enumerate}
+        \item 从数据集 $\mathcal{D}$ 中采样一个 batch $\mathcal{D}_b$；
+        \item 更新旧策略 $\pi_{\theta_{\text{old}}} \leftarrow \pi_\theta$；
+        \item 对每个 $q \in \mathcal{D}_b$，用 $\pi_{\theta_{\text{old}}}$ 采样 $G$ 条回复 $\{o^{(i)}\}_{i=1}^{G}$；
+        \item 计算奖励 $\{r^{(i)}\}_{i=1}^{G}$ 和组相对优势 $\{A^{(i)}\}$；
+        \item \textbf{For each train step}（多次梯度步）：
+        \begin{itemize}
+            \item 用 GRPO 裁剪目标更新 $\pi_\theta$；
+        \end{itemize}
+    \end{enumerate}
+\end{enumerate}
+\end{templatebox}
+
+\begin{remark}
+GRPO 中 $A^{(i)}$ 对回复 $o^{(i)}$ 中的每个 token 都相同——这意味着 GRPO 不做 token 级别的信用分配（credit assignment）。所有 token 共享同一个优势值。相比之下，PPO 中每个 token 有自己的优势 $\hat{A}_t = R(\tau) - V_\psi(s_t)$，因为价值函数在每个状态点都给出不同的预测。GRPO 用更粗粒度的信号换取了架构的简单性。
+\end{remark}
+
+\begin{example}{GRPO 在 DeepSeek-R1 中的应用}{ch11:ex:grpo-deepseek}
+DeepSeek-R1（2024）使用 GRPO 在数学推理任务上训练 LLM。关键发现：
+
+\textbf{DeepSeek-R1-Zero}：跳过 SFT 阶段，直接从 Base model 用 GRPO 做 RL。结果模型自发涌现了长 chain-of-thought 推理和 ``aha moment''（自我反思）。这证明 RL \emph{不只是对齐工具}——它能\emph{激发}新能力。
+
+使用的奖励函数：
+\begin{itemize}
+    \item \textbf{正确性奖励}：答案匹配标准答案 $\to$ $r = 1$，否则 $r = 0$；
+    \item \textbf{格式奖励}：回复必须用 \texttt{<think>...</think>} 包裹推理过程。
+\end{itemize}
+
+GRPO 的组大小 $G = 64$——对每个数学题采样 64 条回复。
+\end{example}
+
+\subsection{GRPO vs PPO}
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & \textbf{PPO} & \textbf{GRPO} \\
+\midrule
+Baseline & 学习的价值网络 $V_\psi$ & 经验组均值 \\
+额外模型 & 价值网络（同等规模） & 无 \\
+显存需求 & 高（4 个模型） & 低（2 个模型 + 旧策略副本） \\
+计算开销 & 推理 + 训练 $V_\psi$ & 更多推理（$G$ 条/prompt） \\
+信号质量 & 逐 token 优势（细粒度） & 逐回复优势（粗粒度） \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Dr.\ GRPO：修正两个偏差}
+
+GRPO 存在两个系统性偏差，\textbf{Dr.\ GRPO}（Liu et al., 2025）做了修正：
+
+\begin{enumerate}
+    \item \textbf{难度偏差}：当 $\text{std}(\mathbf{r})$ 很小时（问题太简单或太难，所有回复奖励几乎相同），归一化后优势被\emph{放大}，导致模型过度关注这类``无信息量''的 prompt。
+    \item \textbf{长度偏差}：GRPO 按回复长度 $|o_i|$ 归一化梯度，导致：
+    \begin{itemize}
+        \item 正确但短的回复梯度更大 $\to$ 被过度强化；
+        \item 错误但长的回复梯度更小 $\to$ 被欠惩罚；
+        \item 模型学到：如果答不对，就生成很长的回复来减小惩罚。
+    \end{itemize}
+\end{enumerate}
+
+\begin{exercise}{GRPO 优势计算}{ch11:exer:grpo}
+假设对一个数学题采样 $G = 4$ 条回复，奖励分别为 $r^{(1)} = 1, r^{(2)} = 1, r^{(3)} = 0, r^{(4)} = 0$。计算每条回复的 GRPO 优势 $A^{(i)}$。如果改为 $r = (1, 1, 1, 0)$，优势会如何变化？哪种情况下 Dr.\ GRPO 的修正更重要？
+\end{exercise}
+
+\begin{solution}
+第一种情况：$\text{mean} = 0.5$，$\text{std} = 0.5$，所以 $A^{(1)} = A^{(2)} = 1$，$A^{(3)} = A^{(4)} = -1$。
+
+第二种情况：$\text{mean} = 0.75$，$\text{std} = 0.433$，所以 $A^{(1)} = A^{(2)} = A^{(3)} = 0.577$，$A^{(4)} = -1.732$。
+
+第二种情况中 $\text{std}$ 更小，归一化放大效应更强——如果 $G = 4$ 全部正确（$\text{std} = 0$），GRPO 会遇到除以零的问题。这正是 Dr.\ GRPO 需要修正的场景。
+\end{solution}
+
+
+% ============================================================
+\section{DPO / \cn{直接偏好优化}}
+\label{sec:ch11-dpo}
+% ============================================================
+
+\begin{definition}{DPO / 直接偏好优化}{ch11:def:dpo}
+\vocabterm{Direct Preference Optimization (DPO)}{直接偏好优化}（Rafailov et al., 2023）将 RLHF 的``RM + PPO''两步压缩为\textbf{一步监督学习}。通过推导 RLHF 目标的闭式最优解并代入 Bradley-Terry 损失，DPO 直接从偏好对 $(y_w, y_l)$ 训练策略，无需显式奖励模型或在线采样。
+\end{definition}
+
+\subsection{RLHF 最优解的闭式}
+
+回忆 RLHF 目标：$\max_\pi \E_{y \sim \pi}[r(y)] - \beta \, \text{KL}(\pi \| \pi_{\text{ref}})$。
+
+这是带 KL 约束的期望最大化问题。用 Lagrange 乘子法，对每个 $y$ 独立优化：
+
+\begin{theorem}{RLHF 最优策略}{ch11:thm:rlhf-optimal}
+RLHF 目标的最优策略具有闭式解：
+\[
+\pi^*(y \mid x) = \frac{1}{Z(x)} \, \pi_{\text{ref}}(y \mid x) \exp\!\left(\frac{r(y)}{\beta}\right)
+\]
+其中 $Z(x) = \sum_{y'} \pi_{\text{ref}}(y' \mid x) \exp\!\big(r(y') / \beta\big)$ 是归一化常数。
+\end{theorem}
+
+推导过程：
+
+\textbf{Step 1.} 写出目标的 Lagrange 形式：
+\[
+L = \sum_y \pi(y \mid x) \, r(y) - \beta \sum_y \pi(y \mid x) \log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+\]
+
+\textbf{Step 2.} 对 $\pi(y \mid x)$ 求偏导并令为零。注意 $\frac{\partial}{\partial \pi}\big[\pi \log \frac{\pi}{\pi_{\text{ref}}}\big] = \log \frac{\pi}{\pi_{\text{ref}}} + 1$（乘积法则），因此：
+\[
+\frac{\partial L}{\partial \pi(y \mid x)} = r(y) - \beta \!\left(\log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + 1\right) = 0
+\]
+
+\textbf{Step 3.} 解出：
+\[
+\pi^*(y \mid x) = \pi_{\text{ref}}(y \mid x) \cdot \exp\!\left(\frac{r(y)}{\beta} - 1\right)
+\]
+
+\textbf{Step 4.} 归一化（令 $Z(x)$ 吸收常数 $e^{-1}$）得到最终结果。
+
+\textbf{直觉}：最优策略 $=$ 参考策略 $\times$ 指数奖励加权。$\beta$ 大 $\to$ 保守（接近参考），$\beta$ 小 $\to$ 激进（追逐奖励）。
+
+\subsection{反解：用 Policy 表达 Reward}
+
+从最优解倒推 $r(y)$：
+\[
+r(y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)
+\]
+
+关键观察：将此式代入 Bradley-Terry 损失 $-\log \sigma(r(y_w) - r(y_l))$ 时，$\log Z(x)$ 在 $(y_w, y_l)$ 对里\textbf{相同}，会\textbf{消掉}。
+
+\subsection{DPO 损失推导}
+
+代入 Bradley-Terry 损失：
+\begin{align*}
+r(y_w) - r(y_l) &= \beta \log \frac{\pi^*(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi^*(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+\end{align*}
+
+将 $\pi^*$ 替换为要训练的 $\pi_\theta$，得到 DPO 损失：
+
+\begin{theorem}{DPO Loss}{ch11:thm:dpo}
+\[
+\mathcal{L}_{\text{DPO}}(\theta) = -\E_{(x, y_w, y_l)}\!\left[\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right)\right]
+\]
+\end{theorem}
+
+DPO 的\textbf{隐式奖励}为：
+\[
+r_{\text{implicit}}(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+\]
+DPO 等价于在优化一个由 policy 自身定义的奖励，而非一个外部 RM。
+
+% ── TikZ 图 7：DPO vs RLHF 对比 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    box/.style={rectangle, rounded corners=5pt, draw=#1, fill=#1, fill opacity=0.2, text opacity=1,
+        minimum width=2.3cm, minimum height=1cm, font=\small, text=textmain, align=center},
+    arr/.style={-Stealth, thick, draw=textmuted!50},
+    lbl/.style={font=\scriptsize, color=textmuted},
+    title/.style={font=\small\bfseries, color=#1}
+]
+
+% RLHF pipeline (top)
+\node[title=redprimary] at (-1, 3.5) {RLHF:};
+\node[box=defblue] (r1) at (2, 3.5) {Preference\\Data};
+\node[box=vocabpurple] (r2) at (5.5, 3.5) {Train RM\\$r_\varphi$};
+\node[box=exorange] (r3) at (9, 3.5) {PPO\\$\text{Rollout}$};
+\node[box=thmgreen] (r4) at (12.5, 3.5) {$\pi^*$};
+\draw[arr] (r1) -- (r2);
+\draw[arr] (r2) -- (r3);
+\draw[arr] (r3) -- (r4);
+
+% Models needed
+\node[lbl, below=2pt of r3] {4 $\text{models}$: $\pi, \pi_{\text{ref}}, r, V$};
+
+% DPO pipeline (bottom)
+\node[title=thmgreen] at (-1, 1) {DPO:};
+\node[box=defblue] (d1) at (2, 1) {Preference\\Data};
+\node[box=thmgreen, minimum width=5cm] (d2) at (7.2, 1) {$\text{Supervised Learning}$\\$\mathcal{L}_{\text{DPO}}(\theta)$};
+\node[box=thmgreen] (d3) at (12.5, 1) {$\pi^*$};
+\draw[arr] (d1) -- (d2);
+\draw[arr] (d2) -- (d3);
+
+% Models needed
+\node[lbl, below=2pt of d2] {2 $\text{models}$: $\pi, \pi_{\text{ref}}$};
+
+% Comparison
+\draw[thick, accentgold, decorate, decoration={brace, amplitude=10pt}]
+    (14, 4.3) -- (14, 2.8) node[midway, right=12pt, font=\scriptsize, color=accentgold, align=left] {3 $\text{stages}$\\$\text{online sampling}$\\$\text{complex}$};
+\draw[thick, thmgreen, decorate, decoration={brace, amplitude=10pt}]
+    (14, 1.8) -- (14, 0.3) node[midway, right=12pt, font=\scriptsize, color=thmgreen, align=left] {1 $\text{stage}$\\$\text{no sampling}$\\$10\times$ $\text{simpler}$};
+
+\end{tikzpicture}
+\caption{DPO vs RLHF 对比：DPO 将三阶段流水线压缩为一步监督学习，模型数量从 4 个减为 2 个。}
+\label{fig:ch11:dpo-vs-rlhf}
+\end{figure}
+
+\subsection{DPO 的工程优势}
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & \textbf{RLHF (SFT+RM+PPO)} & \textbf{DPO} \\
+\midrule
+模型数量 & 4（$\pi, \pi_{\text{ref}}, r, V$） & 2（$\pi, \pi_{\text{ref}}$） \\
+是否在线采样 & 是（rollout 代价高） & 否（纯监督学习） \\
+训练阶段 & 3 个 & 1 个 \\
+实现复杂度 & 高（需 RL 框架） & 低（HuggingFace \texttt{DPOTrainer}） \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{DPO 的局限}
+
+\begin{enumerate}
+    \item \textbf{Off-policy 问题}：DPO 用固定的 $\pi_{\text{ref}}$，不做 rollout。但偏好数据可能来自更老版本的 policy，形成\vocabterm{Distribution Shift}{分布偏移}。
+    \item \textbf{长度偏见}：训练目标对长回答系统性更友好——$\log \pi(\text{long}) / \log \pi(\text{short})$ 的比例差异大。
+    \item \textbf{与 RLHF 最优解的差距}：实际训练出的 policy 和严格 RLHF 最优解有差距（Azar et al., 2023），因为 DPO 假设 $\pi_\theta$ 足够接近 $\pi^*$。
+\end{enumerate}
+
+\begin{example}{DPO 梯度的直觉}{ch11:ex:dpo-gradient}
+DPO 损失对 $\theta$ 的梯度为：
+\begin{align*}
+\nabla_\theta \mathcal{L}_{\text{DPO}} &= -\underbrace{\sigma\!\left(\hat{r}_l - \hat{r}_w\right)}_{\text{scaling factor}} \left[\beta \nabla_\theta \log \pi_\theta(y_w \mid x) - \beta \nabla_\theta \log \pi_\theta(y_l \mid x)\right]
+\end{align*}
+其中 $\hat{r}_w = \beta \log \frac{\pi_\theta(y_w)}{\pi_{\text{ref}}(y_w)}$，$\hat{r}_l$ 同理。
+
+\textbf{直觉}：前面的 sigmoid 因子 $\sigma(\hat{r}_l - \hat{r}_w)$ 衡量``当前模型犯了多大的错''——如果模型已经正确地给 $y_w$ 更高的隐式奖励（$\hat{r}_w > \hat{r}_l$），sigmoid 接近 0，梯度很小；如果模型错误地偏好 $y_l$（$\hat{r}_l > \hat{r}_w$），sigmoid 接近 1，梯度最大。
+
+梯度的方向总是：\textbf{增大 $\pi_\theta(y_w)$，减小 $\pi_\theta(y_l)$}。
+\end{example}
+
+\begin{remark}
+DPO 的后续变体：
+\begin{itemize}
+    \item \textbf{IPO}（Azar et al.）：修正过拟合问题；
+    \item \textbf{KTO}（Ethayarajh et al.）：只需要二元``好/坏''标签，不需要成对比较；
+    \item \textbf{SimPO}（Meng et al.）：去掉对 $\pi_{\text{ref}}$ 的依赖。
+\end{itemize}
+工业界仍有很多团队坚持使用 RLHF（PPO），因为 on-policy rollout 能利用 RM 的泛化信号，在高质量生产系统中效果更稳定。
+\end{remark}
+
+
+\begin{warningbox}[DPO 的隐式奖励并非真正的奖励模型]
+虽然 DPO 可以从训练好的 $\pi_\theta$ 中``提取''隐式奖励 $r(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$，但这并不等同于一个独立训练的 RM。DPO 的隐式奖励是 policy 的副产品，它的泛化能力和一个专门训练的 RM 不同——它只在训练过的偏好对上可靠，对新的 rollout 可能不准确。这也解释了为什么 DPO 的 off-policy 问题难以避免。
+\end{warningbox}
+
+
+% ============================================================
+\section{方法总览与对比 / \cn{Method Comparison}}
+\label{sec:ch11-comparison}
+% ============================================================
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    method/.style={rectangle, rounded corners=5pt, draw=#1, fill=#1, fill opacity=0.2, text opacity=1,
+        minimum width=2.6cm, minimum height=1.2cm, font=\small\bfseries,
+        text=textmain, align=center},
+    arr/.style={-Stealth, thick, draw=textmuted!50},
+    lbl/.style={font=\scriptsize, color=textmuted, align=center}
+]
+
+% Methods in evolution order
+\node[method=defblue] (sft) at (0, 0) {SFT};
+\node[method=vocabpurple] (rlhf) at (4, 0) {RLHF\\(PPO)};
+\node[method=exorange] (grpo) at (8, 1.2) {GRPO};
+\node[method=thmgreen] (dpo) at (8, -1.2) {DPO};
+
+% Arrows
+\draw[arr] (sft) -- (rlhf) node[midway, above, lbl] {$\text{add preference}$};
+\draw[arr] (rlhf) -- (grpo) node[midway, above left, lbl] {$\text{remove value net}$};
+\draw[arr] (rlhf) -- (dpo) node[midway, below left, lbl] {$\text{remove RM + PPO}$};
+
+% Labels
+\node[lbl, below=10pt of sft] {$\text{Loss: next-token CE}$\\$\text{on chat data}$};
+\node[lbl, below=10pt of rlhf] {$\text{PPO + RM + KL}$\\$\text{4 models}$};
+\node[lbl, right=8pt of grpo] {$\text{PPO clip + group adv}$\\$\text{no value net}$};
+\node[lbl, right=8pt of dpo] {$\text{Supervised loss}$\\$\text{2 models}$};
+
+\end{tikzpicture}
+\caption{Post-training 对齐方法的演进：从 SFT 到 RLHF，再分化为 GRPO（简化基线）和 DPO（简化整个流程）。}
+\label{fig:ch11:method-evolution}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & \textbf{SFT} & \textbf{RLHF} & \textbf{GRPO} & \textbf{DPO} \\
+\midrule
+$\text{需要 RM}$ & $\times$ & $\checkmark$ & $\checkmark$ & $\times$ \\
+$\text{需要价值网络}$ & $\times$ & $\checkmark$ & $\times$ & $\times$ \\
+$\text{在线采样}$ & $\times$ & $\checkmark$ & $\checkmark$ & $\times$ \\
+$\text{模型数}$ & 1 & 4 & 2--3 & 2 \\
+$\text{训练信号}$ & $\text{示范}$ & $\text{偏好 + RM}$ & $\text{偏好/验证器}$ & $\text{偏好}$ \\
+$\text{实现复杂度}$ & $\text{低}$ & $\text{高}$ & $\text{中}$ & $\text{低}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+
+% ============================================================
+\section{Exercises / \cn{练习}}
+\label{sec:ch11-exercises}
+% ============================================================
+
+\begin{exercise}{策略梯度推导}{ch11:exer:pg-derivation}
+从 $J(\theta) = \E_{\tau \sim \pi_\theta}[R(\tau)]$ 出发，完整推导 REINFORCE 梯度公式。明确指出哪一步用了 log-derivative trick，以及为什么环境动力学 $p(s_{t+1} \mid s_t, a_t)$ 不出现在最终梯度中。
+\end{exercise}
+
+\begin{exercise}{Baseline 无偏性}{ch11:exer:baseline}
+证明：对于任意仅依赖状态 $s_t$ 的 baseline 函数 $b(s_t)$，$\E_{\tau \sim \pi_\theta}\!\left[\sum_t \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, b(s_t)\right] = 0$。如果 $b$ 也依赖 $a_t$，证明就会失败——指出具体哪一步不再成立。
+\end{exercise}
+
+\begin{exercise}{PPO 裁剪分析}{ch11:exer:ppo-clip}
+设 $\epsilon = 0.2$。对于某个 token，$r_t = 1.5$, $A_t = 2$。
+\begin{enumerate}
+    \item PPO 裁剪后的目标值是多少？
+    \item 此时关于 $\theta$ 的梯度是多少？
+    \item 如果换成 $A_t = -2$，答案如何变化？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item $r_t = 1.5 > 1 + \epsilon = 1.2$ 且 $A_t = 2 > 0$，使用裁剪值 $(1+\epsilon) A_t = 1.2 \times 2 = 2.4$。
+    \item 梯度为零——裁剪目标不依赖 $\theta$。
+    \item $r_t = 1.5 > 1.2$ 且 $A_t = -2 < 0$：此时 $r_t A_t = -3 < (1+\epsilon)A_t = -2.4$，$\min(-3, -2.4) = -3$，使用 $r_t A_t$（不裁剪）。梯度不为零，策略继续修正这个``坏 token 的概率被推高''的错误。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{DPO 损失推导}{ch11:exer:dpo-derivation}
+从 RLHF 最优策略 $\pi^*(y \mid x) = \frac{1}{Z(x)} \pi_{\text{ref}}(y \mid x) \exp(r(y) / \beta)$ 出发：
+\begin{enumerate}
+    \item 反解出 $r(y)$ 关于 $\pi^*$ 和 $\pi_{\text{ref}}$ 的表达式；
+    \item 代入 Bradley-Terry 损失 $-\log \sigma(r(y_w) - r(y_l))$，说明为什么 $Z(x)$ 消掉了；
+    \item 写出最终的 DPO 损失。
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}{方法选择}{ch11:exer:method-choice}
+你正在对齐一个 7B 参数的数学推理模型。你有：
+\begin{itemize}
+    \item 50K 道数学题，每题有标准答案可验证；
+    \item 2 张 A100 80GB GPU。
+\end{itemize}
+你会选 RLHF、GRPO 还是 DPO？说明理由，考虑显存、奖励信号类型和实现复杂度。
+\end{exercise}
+
+\begin{solution}
+推荐 \textbf{GRPO}。理由：
+
+\textbf{奖励信号}：数学题有标准答案可验证，可以用确定性的 0/1 奖励（RLVR 设定），不需要训练 RM。这排除了 DPO（DPO 需要偏好对，不能直接用验证器奖励）。
+
+\textbf{显存}：2 张 A100 80GB = 160GB 总显存。RLHF 需要 4 个 7B 模型（$\pi, \pi_{\text{ref}}, r, V$），约 $4 \times 14\text{GB} = 56\text{GB}$ 仅参数，加优化器状态很可能不够。GRPO 不需要价值网络和 RM，只需 $\pi_\theta$ 和 $\pi_{\theta_{\text{old}}}$（后者可共享权重通过冻结实现），显存压力小得多。
+
+\textbf{实现}：GRPO 的实现比 PPO 简单——没有价值网络训练、没有 GAE 计算，核心就是采样 $G$ 条回复 + z-score 归一化 + 裁剪目标。这正是 DeepSeek-R1 成功使用的方法。
+\end{solution}
+
+\begin{exercise}{Bradley-Terry 与 Binary Cross-Entropy}{ch11:exer:bt-bce}
+证明 Bradley-Terry 损失 $\mathcal{L} = -\log \sigma(r(y_w) - r(y_l))$ 等价于 binary cross-entropy loss $-(y \log p + (1-y) \log(1-p))$，其中 $y = 1$（winner 总是正标签），$p = \sigma(r(y_w) - r(y_l))$。
+\end{exercise}
+
+\begin{solution}
+代入 $y = 1$：
+\[
+-(1 \cdot \log p + 0 \cdot \log(1-p)) = -\log p = -\log \sigma(r(y_w) - r(y_l))
+\]
+与 Bradley-Terry 损失完全一致。这说明奖励模型的训练本质上是一个\textbf{二分类问题}：给定一对 $(y_w, y_l)$，分类器需要判断 ``$y_w$ 更好''——而标签永远是正。
+\end{solution}
+
+\begin{exercise}{DPO 的 $\beta$ 敏感性}{ch11:exer:dpo-beta}
+DPO 损失中的 $\beta$ 控制 KL 惩罚强度。分析以下极端情况：
+\begin{enumerate}
+    \item $\beta \to 0$：DPO 损失会发生什么？模型行为如何？
+    \item $\beta \to \infty$：DPO 损失会发生什么？模型行为如何？
+    \item 实践中 $\beta$ 通常取什么范围？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item $\beta \to 0$：DPO 损失中 $\beta \log \frac{\pi_\theta}{\pi_{\text{ref}}}$ 趋于零，loss 始终接近 $-\log \sigma(0) = \log 2$，梯度消失——模型几乎不更新。从 RLHF 视角看，$\beta \to 0$ 意味着 KL 惩罚极小，但 DPO 中 $\beta$ 同时缩放了隐式奖励的尺度，所以效果不同于``无 KL 约束''。
+    \item $\beta \to \infty$：$\log \frac{\pi_\theta}{\pi_{\text{ref}}}$ 的任何微小差异都被放大。模型会剧烈调整 $\pi_\theta$ 使 $\pi_\theta(y_w) / \pi_{\text{ref}}(y_w)$ 远大于 $\pi_\theta(y_l) / \pi_{\text{ref}}(y_l)$——容易过拟合到训练集中的偏好对。
+    \item 实践中 $\beta \in [0.05, 0.5]$，常用 $\beta = 0.1$。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{RLOO vs GRPO}{ch11:exer:rloo-grpo}
+RLOO（REINFORCE Leave-One-Out）是另一种不需要价值网络的 baseline 方法：对每个 prompt 采样 $G$ 条回复，第 $i$ 条回复的 baseline 是\emph{除它以外}的其他回复的平均奖励：
+\[
+b^{(i)} = \frac{1}{G-1}\sum_{j \neq i} r^{(j)}
+\]
+对比 GRPO 的 z-score 归一化 $A^{(i)} = (r^{(i)} - \text{mean}(\mathbf{r})) / \text{std}(\mathbf{r})$，讨论：
+\begin{enumerate}
+    \item RLOO 和 GRPO 在 baseline 计算上有什么区别？
+    \item 为什么 GRPO 除以标准差可能导致问题？
+    \item 在什么场景下 RLOO 可能更好？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item RLOO 用 leave-one-out 均值作为 baseline，然后直接用 $r^{(i)} - b^{(i)}$ 作为加权系数。GRPO 用全组均值和标准差做 z-score 归一化。RLOO 不做标准差归一化。
+    \item 当所有回复奖励相同或几乎相同时（$\text{std} \approx 0$），GRPO 的除法会放大噪声甚至数值溢出。这就是 Dr.\ GRPO 要修正的难度偏差问题。
+    \item 当奖励分布的方差在不同 prompt 间差异很大时，RLOO 更稳定，因为它不做标准差归一化。对于``简单''prompt（所有回复都正确）或``困难''prompt（所有回复都错误），RLOO 的 baseline 更自然。
+\end{enumerate}
+\end{solution}
+
+% ── 本章总结 ──
+\begin{keypoint}
+\textbf{本章核心公式速查}：
+
+\textbf{1. SFT}：$\mathcal{L}_{\text{SFT}} = -\sum_{t \in \text{asst}} \log \pi_\theta(y_t \mid y_{<t}, x)$
+
+\textbf{2. REINFORCE}：$\nabla_\theta J = \E_{\tau \sim \pi_\theta}\!\left[\sum_t \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, R(\tau)\right]$
+
+\textbf{3. PPO}：$\mathcal{J}^{\text{CLIP}} = \E\!\left[\sum_t \min(r_t A_t, \operatorname{clip}(r_t, 1\pm\epsilon) A_t)\right]$
+
+\textbf{4. Bradley-Terry}：$P(y_w \succ y_l) = \sigma(r(y_w) - r(y_l))$
+
+\textbf{5. RLHF}：$\mathcal{J}^{\text{RLHF}} = \E[R(\tau)] - \beta \, D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$
+
+\textbf{6. GRPO 优势}：$A^{(i)} = \frac{r^{(i)} - \text{mean}(\mathbf{r})}{\text{std}(\mathbf{r})}$
+
+\textbf{7. DPO}：$\mathcal{L}_{\text{DPO}} = -\log \sigma\!\left[\beta \log \frac{\pi_\theta(y_w)}{\pi_{\text{ref}}(y_w)} - \beta \log \frac{\pi_\theta(y_l)}{\pi_{\text{ref}}(y_l)}\right]$
+
+\textbf{方法选择指南}：
+\begin{itemize}
+    \item 有偏好对、要求简单 $\to$ \textbf{DPO}
+    \item 有验证器（数学/代码）、需要 on-policy 探索 $\to$ \textbf{GRPO}
+    \item 有 RM、追求最高质量、工程资源充足 $\to$ \textbf{RLHF (PPO)}
+    \item 仅有示范数据 $\to$ \textbf{SFT}
+\end{itemize}
+\end{keypoint}

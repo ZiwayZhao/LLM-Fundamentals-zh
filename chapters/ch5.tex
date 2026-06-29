@@ -1,0 +1,866 @@
+% ============================================================
+% 第5章 混合专家模型 / Mixture of Experts
+% Source: CS336 Lecture 4 notes (ch04-moe.tex)
+% ============================================================
+
+\chapter{Mixture of Experts / \cn{混合专家模型}}
+\label{ch5:main}
+
+\begin{examtip}[本章知识要点]
+本章覆盖 \vocabterm{Mixture of Experts (MoE)}{混合专家模型} 的完整设计空间：
+\begin{itemize}
+  \item \textbf{核心思想}：把一个大 FFN 替换成多个专家 FFN + 路由器，每个 token 只经过 $k$ 个专家，实现\textbf{同 FLOPs 下更多参数}
+  \item \textbf{路由机制}：Token-choice Top-$k$ 策略、Gate-before-TopK 与 Gate-after-TopK 两种变体
+  \item \textbf{负载均衡}：辅助损失（Switch Transformer）、设备级均衡（DeepSeek V1/V2）、无辅助损失均衡（DeepSeek V3）
+  \item \textbf{专家规模}：细粒度专家分割（fine-grained segmentation）与共享专家隔离（shared expert isolation）
+  \item \textbf{工程实践}：Expert Parallelism、All-to-All 通信、Upcycling、MegaBlocks
+  \item \textbf{代表模型}：Switch Transformer、Mixtral、DBRX、DeepSeek V1/V2/V3、OLMoE、LLaMA 4
+\end{itemize}
+\end{examtip}
+
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch5:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+Mixture of Experts (MoE) & 混合专家模型 & 稀疏激活的条件计算架构 \\
+Router / Gate & 路由器 / 门控 & 决定每个 token 被发送到哪些专家 \\
+Expert & 专家网络 & 通常是独立的 FFN 子网络 \\
+Top-$k$ Routing & Top-$k$ 路由 & 每个 token 选择得分最高的 $k$ 个专家 \\
+Load Balancing & 负载均衡 & 确保各专家被均匀使用的机制 \\
+Auxiliary Loss & 辅助损失 & 附加损失项，用于惩罚不均衡的路由 \\
+Expert Parallelism (EP) & 专家并行 & 将不同专家分配到不同设备的并行策略 \\
+All-to-All Communication & 全对全通信 & token 在设备间按路由结果交换的通信模式 \\
+Sparse Model & 稀疏模型 & 每个输入只激活部分参数的模型 \\
+Dense Model & 稠密模型 & 每个输入经过所有参数的模型 \\
+Capacity Factor & 容量因子 & 每个专家单 batch 可处理的 token 上限系数 \\
+Token Dropping & Token 丢弃 & 超出专家容量的 token 被丢弃或回退 \\
+Upcycling & 上循环初始化 & 从预训练 Dense 模型初始化 MoE 的方法 \\
+Fine-grained Expert & 细粒度专家 & 更多更小的专家，提供更多组合自由度 \\
+Shared Expert & 共享专家 & 始终激活的专家，负责学习通用知识 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{MoE Motivation / \cn{MoE 的动机}}
+\label{ch5:sec:motivation}
+% ============================================================
+
+\subsection{Dense vs. Sparse / \cn{稠密与稀疏}}
+\label{ch5:subsec:dense-vs-sparse}
+
+在标准 Transformer 中，每个 token 都经过\textbf{所有参数}的计算——这就是所谓的 \vocabterm{dense model}{稠密模型}。增加模型性能的最直接方式是增加参数量，但参数量的增加直接导致 FLOPs 的线性增长，训练和推理的计算成本都随之上升。
+
+MoE 的核心洞察是：\textbf{能否将"增加参数量"与"增加计算量"解耦？} 答案是肯定的——通过 \vocabterm{conditional computation}{条件计算}，让每个 token 只使用模型的一部分参数。
+
+\begin{keypoint}
+\textbf{MoE 的核心等式}：同 FLOPs $\approx$ dense 模型，但总参数量可以大 $N/k$ 倍。其中 $N$ 是专家总数，$k$ 是每个 token 激活的专家数。更多参数意味着更大的模型容量（model capacity），而每个 token 的计算代价几乎不变。
+\end{keypoint}
+
+% ── Dense vs Sparse 对比图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={draw, rounded corners=3pt, minimum width=2.8cm, minimum height=0.7cm, align=center, thick},
+  arrow/.style={-{Stealth[length=4pt]}, thick},
+  node distance=0.4cm
+]
+  % Dense side
+  \node[font=\normalsize\bfseries, color=defblue] (dtitle) {Dense Model};
+  \node[block, fill=lightblue, below=0.5cm of dtitle] (dinput) {Input $x$};
+  \node[block, fill=lightgreen, below=of dinput] (dffn) {FFN (全部参数)};
+  \node[block, fill=lightblue, below=of dffn] (dout) {Output $y$};
+  \draw[arrow] (dinput) -- (dffn);
+  \draw[arrow] (dffn) -- (dout);
+
+  % Annotation
+  \node[right=0.1cm of dffn, font=\scriptsize, color=textmuted, align=left] {参数: $P$\\FLOPs: $\mathcal{O}(P)$};
+
+  % Sparse side
+  \node[font=\normalsize\bfseries, color=redprimary, right=5.5cm of dtitle] (stitle) {Sparse (MoE) Model};
+  \node[block, fill=lightblue, below=0.5cm of stitle] (sinput) {Input $x$};
+  \node[block, fill=lightyellow, below=of sinput] (srouter) {Router};
+  \node[block, fill=lightgreen, below left=0.6cm and 0.3cm of srouter] (se1) {Expert 1};
+  \node[block, fill=lightgreen, below right=0.6cm and 0.3cm of srouter] (se2) {Expert 2};
+  \node[below=0.1cm of se1, font=\scriptsize, color=textmuted] (sedots) {$\cdots$ (共 $N$ 个)};
+  \node[block, fill=lightblue, below=1.0cm of srouter, yshift=-1.2cm] (sout) {Output $y$};
+
+  \draw[arrow] (sinput) -- (srouter);
+  \draw[arrow, color=redprimary] (srouter) -- node[left, font=\scriptsize]{Top-$k$} (se1);
+  \draw[arrow, color=redprimary] (srouter) -- (se2);
+  \draw[arrow, color=redprimary] (se1) -- (sout);
+  \draw[arrow, color=redprimary] (se2) -- (sout);
+
+  % Annotation
+  \node[right=0.1cm of se2, font=\scriptsize, color=textmuted, align=left] {参数: $NP$\\FLOPs: $\mathcal{O}(kP)$};
+
+  % Divider
+  \draw[dashed, color=borderwarm, thick] ([xshift=2.5cm]dtitle.east) ++(0, 0.5) -- ++(0, -6.5);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Why MoE Now / \cn{为什么现在是 MoE 的时代}}
+\label{ch5:subsec:why-now}
+
+MoE 的思想可以追溯到 1991 年 Jacobs 等人的工作，但在大语言模型中直到 2022--2024 年才真正普及。四个关键因素推动了这一趋势：
+
+\begin{enumerate}
+  \item \textbf{同 FLOPs 下参数越多性能越好}：Fedus 等人 (2022) 的实验表明，在固定 FLOPs 预算下，拥有更多参数的模型（即使稀疏激活）始终优于参数更少的稠密模型。MoE 恰好将"增参数"和"增 FLOPs"解耦。
+  \item \textbf{训练更快}：OLMoE 报告显示，达到同等 loss 水平，MoE 只需要稠密模型\textbf{约 1/7 的训练时间}。
+  \item \textbf{天然适合并行}：不同专家可以放在不同设备上，形成 \vocabterm{Expert Parallelism}{专家并行}。每张卡持有一部分专家，token 通过 All-to-All 通信被路由到对应卡上。
+  \item \textbf{开源领跑者几乎全是 MoE}：Mixtral 8$\times$7B、Grok-1、DBRX、DeepSeek V1/V2/V3、Qwen MoE、LLaMA 4 Maverick、OLMoE 等。
+\end{enumerate}
+
+\subsection{Historical Barriers / \cn{MoE 的历史阻碍}}
+\label{ch5:subsec:barriers}
+
+MoE 没有更早流行，主要有三个原因：
+
+\begin{itemize}
+  \item \textbf{基础设施复杂}：需要 All-to-All 通信、动态负载均衡、稀疏矩阵乘法内核（如 MegaBlocks）。单机小实验无法体现 MoE 的优势。
+  \item \textbf{训练目标启发式且不稳定}：路由操作不可微，需要添加辅助损失，而这些辅助项本身需要精心调参。
+  \item \textbf{微调敏感}：稀疏模型在小规模监督微调（SFT）数据上容易过拟合。
+\end{itemize}
+
+
+% ============================================================
+\section{MoE Architecture / \cn{MoE 架构}}
+\label{ch5:sec:architecture}
+% ============================================================
+
+\subsection{MoE Layer / \cn{MoE 层}}
+\label{ch5:subsec:moe-layer}
+
+\begin{definition}{MoE Layer / MoE 层}{ch5:def:moe-layer}
+一个 \vocabterm{MoE layer}{MoE 层} 由 $N$ 个 \vocabterm{expert network}{专家网络} $E_1, \dots, E_N$（通常是独立的 FFN）和一个 \vocabterm{router}{路由器}（也称门控函数 $g$）组成。对于输入 $x$，MoE 层的输出为：
+\begin{equation}
+\label{eq:ch5:moe-layer}
+\text{MoE}(x) = \sum_{i \in \text{Top-}k(x)} g_i(x) \cdot E_i(x)
+\end{equation}
+其中 $g(x) = \operatorname{softmax}(W_g x) \in \R^N$ 是 \vocabterm{gating distribution}{门控分布}，$\text{Top-}k(x)$ 是 $g(x)$ 中取值最大的 $k$ 个索引。
+\end{definition}
+
+% ── MoE 架构图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={draw, rounded corners=3pt, minimum height=0.8cm, align=center, thick},
+  expert/.style={block, fill=lightblue, minimum width=2cm},
+  arrow/.style={-{Stealth[length=4pt]}, thick},
+  node distance=0.4cm
+]
+  % Input
+  \node[font=\normalsize] (in) {$x$};
+
+  % Router
+  \node[block, fill=lightyellow, minimum width=2.2cm, right=1cm of in] (router) {Router $g(x)$};
+
+  % Experts
+  \node[expert, right=2.2cm of router, yshift=2.0cm] (e1) {Expert $E_1$};
+  \node[expert, right=2.2cm of router, yshift=0.7cm] (e2) {Expert $E_2$};
+  \node[right=2.2cm of router, yshift=-0.3cm, font=\normalsize, color=textmuted] (edots) {$\vdots$};
+  \node[expert, fill=bgaccent, right=2.2cm of router, yshift=-1.3cm] (eN) {Expert $E_N$};
+
+  % Active markers
+  \node[left=0.1cm of e1, font=\scriptsize, color=redprimary] {$g_1$};
+  \node[left=0.1cm of e2, font=\scriptsize, color=redprimary] {$g_2$};
+
+  % Combiner
+  \node[block, fill=lightgreen, minimum width=2.2cm, right=2cm of edots, yshift=0.3cm] (comb) {$\sum g_i \cdot E_i(x)$};
+
+  % Output
+  \node[font=\normalsize, right=1cm of comb] (out) {$y$};
+
+  % Arrows
+  \draw[arrow] (in) -- (router);
+  \draw[arrow, color=redprimary, line width=1.2pt] (router) -- node[above, font=\scriptsize, color=redprimary]{Top-$k$} (e1);
+  \draw[arrow, color=redprimary, line width=1.2pt] (router) -- (e2);
+  \draw[arrow, dashed, color=textmuted] (router) -- (eN);
+  \draw[arrow, color=redprimary] (e1) -- (comb);
+  \draw[arrow, color=redprimary] (e2) -- (comb);
+  \draw[arrow] (comb) -- (out);
+
+  % Caption
+  \node[below=1.0cm of edots, font=\scriptsize, color=textmuted, align=center] {红色箭头：被选中的 Top-$k$ 专家\\灰色虚线：未被激活的专家};
+\end{tikzpicture}
+\end{center}
+
+\begin{keypoint}
+\textbf{参数量 vs 计算量}：若每个专家 FFN 的参数量为 $P$，则 MoE 层的总参数量约为 $NP$，但每个 token 只激活 $kP$ 的参数。因此，FLOPs 与稠密模型相当，但模型容量扩大了 $N/k$ 倍。
+\end{keypoint}
+
+
+% ============================================================
+\section{Routing / \cn{路由机制}}
+\label{ch5:sec:routing}
+% ============================================================
+
+路由是 MoE 的核心组件——它决定每个 token 被发送到哪些专家。本节讨论路由函数的设计、Top-$k$ 策略的变体，以及不同模型的路由选择。
+
+\subsection{Routing Taxonomy / \cn{路由分类}}
+\label{ch5:subsec:routing-taxonomy}
+
+路由策略大致分为三类：
+
+\begin{center}
+\begin{tabular}{@{}l l l@{}}
+\toprule
+\tblhdr{类型} & \tblhdr{做法} & \tblhdr{使用情况} \\
+\midrule
+Token-choice Top-$k$ & token 选择 $k$ 个专家 & \textbf{绝大多数 MoE}（主流） \\
+Expert-choice & 专家选择 token & 少数实验性工作 \\
+Global optimization & 求解匹配问题 & Clark 2022 等，非主流 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+实践中，几乎所有生产级 MoE 都采用 \vocabterm{token-choice top-$k$}{token 选择 Top-$k$} 路由。
+
+\subsection{Top-$k$ Variants / \cn{Top-$k$ 变体}}
+\label{ch5:subsec:topk-variants}
+
+Top-$k$ 路由有两种常见的实现方式，区别在于 \textbf{softmax 归一化与 Top-$k$ 选择的先后顺序}：
+
+\begin{definition}{Gate-before-TopK / \cn{先门控后选择}}{ch5:def:gate-before}
+先对所有专家的 logits 做 softmax，得到完整的概率分布，然后选取概率最大的 $k$ 个专家：
+\begin{equation}
+\label{eq:ch5:gate-before}
+g(x) = \operatorname{softmax}(W_g x), \quad
+\text{MoE}(x) = \sum_{i \in \text{Top-}k} g_i(x) \cdot E_i(x)
+\end{equation}
+注意此时权重之和 $\sum_{i \in \text{Top-}k} g_i(x) < 1$。代表模型：DeepSeek V1/V2、Grok、Qwen MoE。
+\end{definition}
+
+\begin{definition}{Gate-after-TopK / \cn{先选择后门控}}{ch5:def:gate-after}
+先用原始 logits 选出 Top-$k$ 个专家，再在这 $k$ 个专家上做 softmax 归一化：
+\begin{equation}
+\label{eq:ch5:gate-after}
+\tilde{g}_i(x) = \frac{\exp(s_i(x))}{\sum_{j \in \text{Top-}k} \exp(s_j(x))}, \quad
+\text{MoE}(x) = \sum_{i \in \text{Top-}k} \tilde{g}_i(x) \cdot E_i(x)
+\end{equation}
+此时权重之和恒等于 1。代表模型：Mixtral、DBRX、DeepSeek V3。
+\end{definition}
+
+% ── Top-K 路由流程图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=3pt, minimum width=2cm, minimum height=0.7cm, align=center, thick},
+  arrow/.style={-{Stealth[length=4pt]}, thick},
+]
+  % Gate-before-TopK (top row)
+  \node[font=\small\bfseries, color=defblue] (t1) {Gate-before-TopK};
+  \node[box, fill=lightblue, below=0.4cm of t1] (logit1) {$s = W_g x$};
+  \node[box, fill=lightgreen, right=0.8cm of logit1] (sm1) {softmax};
+  \node[box, fill=lightyellow, right=0.8cm of sm1] (topk1) {Top-$k$};
+  \node[box, fill=lightpurple, right=0.8cm of topk1] (out1) {$\sum g_i E_i$};
+  \draw[arrow] (logit1) -- (sm1);
+  \draw[arrow] (sm1) -- (topk1);
+  \draw[arrow] (topk1) -- (out1);
+  \node[below=0.05cm of out1, font=\scriptsize, color=textmuted] {$\sum g_i < 1$};
+
+  % Gate-after-TopK (bottom row)
+  \node[font=\small\bfseries, color=redprimary, below=1.5cm of t1] (t2) {Gate-after-TopK};
+  \node[box, fill=lightblue, below=0.4cm of t2] (logit2) {$s = W_g x$};
+  \node[box, fill=lightyellow, right=0.8cm of logit2] (topk2) {Top-$k$};
+  \node[box, fill=lightgreen, right=0.8cm of topk2] (sm2) {softmax};
+  \node[box, fill=lightpurple, right=0.8cm of sm2] (out2) {$\sum \tilde{g}_i E_i$};
+  \draw[arrow] (logit2) -- (topk2);
+  \draw[arrow] (topk2) -- (sm2);
+  \draw[arrow] (sm2) -- (out2);
+  \node[below=0.05cm of out2, font=\scriptsize, color=textmuted] {$\sum \tilde{g}_i = 1$};
+\end{tikzpicture}
+\end{center}
+
+\subsection{Choice of $k$ / \cn{$k$ 的选择}}
+\label{ch5:subsec:choice-of-k}
+
+不同模型在 $k$ 的选择上差异较大。以下是代表性模型的配置：
+
+\begin{center}
+\begin{tabular}{@{}l c c l@{}}
+\toprule
+\tblhdr{模型} & \tblhdr{专家数 $N$} & \tblhdr{激活数 $k$} & \tblhdr{门控方式} \\
+\midrule
+Switch Transformer & 64 & 1 & Gate-before \\
+GShard & 2048 & 2 & Gate-before \\
+Mixtral 8$\times$7B & 8 & 2 & Gate-after \\
+Grok-1 & 8 & 2 & Gate-before \\
+DBRX & 16 & 4 & Gate-after \\
+Qwen 1.5 MoE & 60+4 shared & 4 & Gate-before \\
+DeepSeek V1 & 64+2 shared & 6 & Gate-before \\
+DeepSeek V3 & 256+1 shared & 8 & Gate-after (Sigmoid) \\
+OLMoE & 64 & 8 & Gate-before \\
+LLaMA 4 Maverick & 128+1 shared & 1 & Gate-after \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{remark}
+哈希路由作为基线（Roller 等, 2021）：简单地用哈希函数将 token 分配给专家，效果当然不如 Top-$k$，但它证明了\textbf{多样性本身}也能带来增益，不仅仅依赖路由的"智能"。这说明 MoE 的部分优势来源于组合爆发（combinatorial explosion）——不同 token 路过不同的参数子集。
+\end{remark}
+
+
+% ============================================================
+\section{Expert Design / \cn{专家设计}}
+\label{ch5:sec:expert-design}
+% ============================================================
+
+MoE 的设计空间不仅包括路由策略，还包括专家本身的规模和组织方式。本节介绍两个关键设计维度：\vocabterm{fine-grained expert segmentation}{细粒度专家分割} 和 \vocabterm{shared expert isolation}{共享专家隔离}。
+
+\subsection{Fine-grained Expert Segmentation / \cn{细粒度专家分割}}
+\label{ch5:subsec:fine-grained}
+
+\begin{keypoint}
+\textbf{核心直觉}：与其使用少数大专家，不如使用更多更小的专家——专家总数增加、每个变小、激活数增加，总参数量和 FLOPs 保持不变。这给路由器更多的组合自由度。
+\end{keypoint}
+
+具体地，假设原始设计为 $N_0$ 个专家、每个参数量 $P_0$、激活 $k_0$ 个。细粒度分割后变为 $N = mN_0$ 个专家、每个参数量 $P_0/m$、激活 $k = mk_0$ 个。
+
+\begin{example}{Fine-grained Ablation / \cn{细粒度消融实验}}{ch5:ex:fine-grained}
+DeepSeek V1 的消融实验：在\textbf{总参数量和 FLOPs 完全相同}的条件下比较：
+\begin{center}
+\begin{tabular}{@{}l c c c@{}}
+\toprule
+\tblhdr{配置} & \tblhdr{专家数} & \tblhdr{激活数} & \tblhdr{细粒度比例} \\
+\midrule
+Baseline & 8 & 2 & 1 (Mixtral 风格) \\
+Fine-grained & 64 & 6 & 1/4 \\
+\bottomrule
+\end{tabular}
+\end{center}
+结果：细粒度配置的 loss 明显更低。更多更小的专家 $+$ 更多激活数 $=$ 更好的性能。
+\end{example}
+
+\subsection{Shared Expert Isolation / \cn{共享专家隔离}}
+\label{ch5:subsec:shared-expert}
+
+\begin{definition}{Shared Expert / \cn{共享专家}}{ch5:def:shared-expert}
+在标准路由专家之外，设置 1--2 个 \vocabterm{shared expert}{共享专家}，对\textbf{所有 token 始终激活}。MoE 层的输出变为：
+\begin{equation}
+\label{eq:ch5:shared-expert}
+\text{MoE}(x) = \underbrace{\sum_{s \in \text{Shared}} E_s(x)}_{\text{始终激活}} + \underbrace{\sum_{i \in \text{Top-}k(x)} g_i(x) \cdot E_i(x)}_{\text{路由选择}}
+\end{equation}
+\end{definition}
+
+\textbf{设计动机}：有些通用知识（如语法规则、标点处理等）是所有 token 都需要的。如果没有共享专家，每个路由专家都必须独立学习这些通用知识，造成参数浪费。通过设置共享专家来"隔离"通用知识，让路由专家专注于学习特定领域的专业知识。
+
+\begin{warningbox}[共享专家的争议]
+DeepSeek 的实验报告显示 shared expert 带来小但稳定的增益。然而 OLMoE 的消融实验表明 shared expert 的收益很小。这一设计选择尚未在社区中完全达成共识。\textbf{趋势是共享专家数从 2 回落到 1 或 0。}
+\end{warningbox}
+
+\subsection{Configuration of Major Models / \cn{主流模型配置}}
+\label{ch5:subsec:model-configs}
+
+\begin{center}
+\begin{tabular}{@{}l c c c c@{}}
+\toprule
+\tblhdr{模型} & \tblhdr{路由专家} & \tblhdr{激活数} & \tblhdr{共享专家} & \tblhdr{细粒度比例} \\
+\midrule
+GShard & 2048 & 2 & 0 & -- \\
+Switch Transformer & 64 & 1 & 0 & -- \\
+Mixtral 8$\times$7B & 8 & 2 & 0 & -- \\
+DBRX & 16 & 4 & 0 & -- \\
+Grok-1 & 8 & 2 & 0 & -- \\
+\textbf{DeepSeek V1} & 64 & 6 & 2 & 1/4 \\
+Qwen 1.5 MoE & 60 & 4 & 4 & 1/8 \\
+\textbf{DeepSeek V3} & 256 & 8 & 1 & 1/14 \\
+OLMoE & 64 & 8 & 0 & 1/8 \\
+LLaMA 4 Maverick & 128 & 1 & 1 & 1/2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keypoint}
+\textbf{发展趋势}：观察上表可以发现三个明确的趋势——(1) 专家数量越来越多；(2) 每 token 激活数稳定在 $1 \sim 8$；(3) 共享专家数从 2 回落到 1 或 0。
+\end{keypoint}
+
+
+% ============================================================
+\section{Load Balancing / \cn{负载均衡}}
+\label{ch5:sec:load-balancing}
+% ============================================================
+
+路由机制的一个核心挑战是 \vocabterm{load balancing}{负载均衡}。如果不加干预，路由器容易陷入\textbf{强者恒强}的正反馈循环——将所有 token 集中到少数几个专家，其他专家从未被选中、从未收到梯度，永久"饿死"。
+
+\subsection{The Starvation Problem / \cn{饿死问题}}
+\label{ch5:subsec:starvation}
+
+% ── 负载均衡概念图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  expert/.style={draw, rounded corners=3pt, minimum width=1.6cm, minimum height=0.6cm, align=center, thick},
+  arrow/.style={-{Stealth[length=3pt]}, thick},
+]
+  % Title
+  \node[font=\small\bfseries, color=redprimary] (t1) {Without Balancing};
+  \node[font=\small\bfseries, color=thmgreen, right=5cm of t1] (t2) {With Balancing};
+
+  % Unbalanced
+  \node[expert, fill=lightgreen, below=0.5cm of t1, minimum width=3.5cm] (ub1) {Expert 1 (90\%)};
+  \node[expert, fill=lightblue, below=0.3cm of ub1, minimum width=0.5cm] (ub2) {E2 (5\%)};
+  \node[expert, fill=lightblue, below=0.3cm of ub2, minimum width=0.4cm] (ub3) {E3 (3\%)};
+  \node[expert, fill=bgaccent, below=0.3cm of ub3, minimum width=0.3cm] (ub4) {E4 (2\%)};
+
+  % Balanced
+  \node[expert, fill=lightgreen, below=0.5cm of t2, minimum width=2.0cm] (b1) {Expert 1 (28\%)};
+  \node[expert, fill=lightgreen, below=0.3cm of b1, minimum width=1.8cm] (b2) {Expert 2 (24\%)};
+  \node[expert, fill=lightgreen, below=0.3cm of b2, minimum width=1.9cm] (b3) {Expert 3 (26\%)};
+  \node[expert, fill=lightgreen, below=0.3cm of b3, minimum width=1.7cm] (b4) {Expert 4 (22\%)};
+
+  % Labels
+  \node[below=0.3cm of ub4, font=\scriptsize, color=redprimary, align=center] {大部分专家饿死\\参数浪费};
+  \node[below=0.3cm of b4, font=\scriptsize, color=thmgreen, align=center] {负载均匀\\参数充分利用};
+\end{tikzpicture}
+\end{center}
+
+解决饿死问题有三条技术路线，下面逐一介绍。
+
+\subsection{Approach 1: Reinforcement Learning / \cn{方法一：强化学习}}
+\label{ch5:subsec:rl-routing}
+
+用 REINFORCE 算法对路由决策直接优化，理论上最为干净。Bengio 等 (2013) 和 Clark 等 (2020) 都尝试过这一方向。
+
+\textbf{结果}：梯度方差大、收敛慢，相对启发式损失\textbf{没有明显优势}，实现复杂度却高得多。\textbf{主流已完全弃用此路线。}
+
+\subsection{Approach 2: Stochastic Perturbation / \cn{方法二：随机扰动}}
+\label{ch5:subsec:stochastic}
+
+Shazeer 等 (2017) 提出在路由分数上添加可学习幅度的高斯噪声：
+\begin{equation}
+\label{eq:ch5:stochastic}
+s_i(x) = (W_g x)_i + \varepsilon_i, \quad \varepsilon_i \sim \mathcal{N}\!\big(0,\; [\text{Softplus}(W_{\text{noise}} x)_i]^2\big)
+\end{equation}
+其中噪声幅度由可学习矩阵 $W_{\text{noise}}$ 控制，使每个专家的扰动尺度自适应。好处是：token 在边界附近时路由决策不再非此即彼，模型学到排序而非硬选择；同时自然鼓励多样化。
+
+Fedus 等 (2022) 改用乘性均匀扰动（stochastic jitter）。但后续工作逐渐弃用了扰动——推理时的稳定性更为重要。
+
+\subsection{Approach 3: Auxiliary Loss / \cn{方法三：辅助损失（主流）}}
+\label{ch5:subsec:aux-loss}
+
+\begin{definition}{Switch Transformer Auxiliary Loss / \cn{Switch Transformer 辅助损失}}{ch5:def:aux-loss}
+Fedus 等 (2022) 提出的辅助损失：
+\begin{equation}
+\label{eq:ch5:aux-loss}
+\mathcal{L}_{\text{aux}} = \alpha N \sum_{i=1}^{N} f_i \cdot P_i
+\end{equation}
+其中：
+\begin{itemize}
+  \item $f_i$：专家 $i$ 在一个 batch 中\textbf{被选中的频率}（离散量，$\sum_i f_i = k$）
+  \item $P_i$：专家 $i$ 在 batch 上的\textbf{平均门控概率}（连续量，$\sum_i P_i = k$）
+  \item $\alpha \approx 0.01$：系数
+\end{itemize}
+\end{definition}
+
+\begin{remark}
+\textbf{为什么不直接最小化 $\sum_i f_i^2$（把频率拉平）？} 因为 $f_i$ 依赖 Top-$k$ 操作，而 Top-$k$ \textbf{不可微}。所以只能通过 $P_i$（门控概率，连续可微）间接惩罚。具体地，$\partial \mathcal{L}_{\text{aux}} / \partial p_i(x) \propto f_i$，即繁忙的专家会收到更大的"压低概率"的梯度。
+\end{remark}
+
+\subsection{Device-level Balancing / \cn{设备级均衡}}
+\label{ch5:subsec:device-balance}
+
+在多机分布式场景下，仅做 per-expert 均衡还不够。DeepSeek V1/V2 引入 \vocabterm{per-device balancing}{设备级均衡}：将专家按 GPU 卡分组，监控每张卡收到的 token 数是否均衡。V2 进一步加入通信收发双向均衡，防止某张卡一直"发多收少"或反之。
+
+\subsection{Aux-Loss-Free Balancing / \cn{无辅助损失均衡}}
+\label{ch5:subsec:aux-loss-free}
+
+\begin{definition}{Dynamic Bias Balancing / \cn{动态偏置均衡}}{ch5:def:dynamic-bias}
+DeepSeek V3 (2024) 提出不使用辅助损失，而是在 logit 上添加 \vocabterm{dynamic bias}{动态偏置}：
+\begin{equation}
+\label{eq:ch5:dynamic-bias}
+\tilde{s}_i(x) = W_g x + b_i
+\end{equation}
+其中 $b_i$ 按 moving average 调整：若专家 $i$ 在当前 batch 中过于繁忙，则 $b_i$ 下降（下一 batch 减少选择该专家的概率）。这是一种\textbf{控制论风格的负反馈机制}——比硬加辅助损失更平滑。
+\end{definition}
+
+\begin{remark}
+DeepSeek V3 论文称其为 ``auxiliary loss free''，但严格来说仍保留了一个 sequence 级的辅助项。主要的均衡工作由 bias 反馈完成，辅助损失的权重很小。
+\end{remark}
+
+\begin{templatebox}[三种均衡策略对比]
+\begin{center}
+\begin{tabular}{@{}l c c c@{}}
+\toprule
+\tblhdr{策略} & \tblhdr{可微性} & \tblhdr{训练稳定性} & \tblhdr{代表工作} \\
+\midrule
+RL (REINFORCE) & 不需要 & 差 & 已弃用 \\
+随机扰动 & 部分 & 中等 & 渐弱 \\
+辅助损失 & 间接 & 好 & Switch, DeepSeek V1/V2 \\
+动态偏置 & 间接 & 最好 & DeepSeek V3 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{templatebox}
+
+
+% ============================================================
+\section{Training Challenges / \cn{训练挑战}}
+\label{ch5:sec:training}
+% ============================================================
+
+\subsection{Training Instability / \cn{训练稳定性}}
+\label{ch5:subsec:stability}
+
+路由器中的 softmax 对数值精度非常敏感。在 bf16 混合精度训练下，微小的数值扰动可能导致路由决策的剧烈变化。
+
+\begin{templatebox}[MoE 训练稳定性方案]
+\begin{enumerate}
+  \item \textbf{路由计算强制使用 fp32}：无论全局精度是 bf16 还是 fp16，路由器的 softmax 计算始终使用 fp32 精度。
+  \item \textbf{z-loss}：与输出层 softmax 类似，添加 z-loss 抑制路由 logit 的数值爆炸：
+  \begin{equation}
+  \label{eq:ch5:zloss}
+  \mathcal{L}_z = \beta \cdot \frac{1}{B} \sum_{j=1}^{B} \log^2 \left( \sum_{i=1}^{N} e^{s_i(x_j)} \right)
+  \end{equation}
+\end{enumerate}
+\end{templatebox}
+
+\subsection{Inference Non-determinism / \cn{推理非确定性}}
+\label{ch5:subsec:nondeterminism}
+
+\vocabterm{Token dropping}{Token 丢弃} 是 MoE 推理中的一个微妙问题：每个专家在单 batch 中有固定的容量上限（capacity），超出容量的 token 被丢弃或回退到残差连接。
+
+\begin{warningbox}[Batch 依赖性]
+同一个 token 的路由结果可能依赖同 batch 中的其他 token——因为 token dropping 的触发取决于同一 batch 中有多少 token 被路由到同一个专家。这意味着\textbf{同一个输入在不同 batch 组合下可能得到不同的输出}。这也是 GPT-4 早期输出不确定性的一个可能解释。
+\end{warningbox}
+
+\subsection{Fine-tuning Sensitivity / \cn{微调易过拟合}}
+\label{ch5:subsec:finetuning}
+
+稀疏模型每个 token 只激活部分参数，在小规模 SFT 数据上泛化能力较差。两种应对方案：
+
+\begin{itemize}
+  \item \textbf{冻结稀疏部分}（Zoph 等）：微调时冻结 MoE 层，只调整 Dense 部分（如注意力层、归一化层）。
+  \item \textbf{大规模 SFT 数据}（DeepSeek）：用足够多的 SFT 数据（如 DeepSeek V1 使用 1.4M 样本），通过数据量弥补稀疏性带来的泛化不足。
+\end{itemize}
+
+
+% ============================================================
+\section{Engineering: Parallelism and Upcycling / \cn{工程：并行与 Upcycling}}
+\label{ch5:sec:engineering}
+% ============================================================
+
+\subsection{Expert Parallelism / \cn{专家并行}}
+\label{ch5:subsec:expert-parallelism}
+
+\vocabterm{Expert Parallelism (EP)}{专家并行} 是 MoE 天然支持的并行策略：将不同专家分配到不同 GPU 上，token 通过 \vocabterm{All-to-All communication}{全对全通信} 在设备间交换。
+
+% ── 专家并行通信图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\footnotesize,
+  gpu/.style={draw, rounded corners=3pt, fill=lightblue, minimum width=3.0cm, minimum height=1.8cm, thick},
+  expert/.style={draw, fill=lightyellow, rounded corners=2pt, minimum width=1.1cm, minimum height=0.5cm, font=\scriptsize},
+  arrow/.style={-{Stealth[length=3pt]}, thick},
+  node distance=0.5cm
+]
+  % GPUs
+  \node[gpu] (g0) {};
+  \node[above=-0.1cm of g0, font=\footnotesize\bfseries, color=defblue] {GPU 0};
+  \node[expert] at ([xshift=-0.55cm]g0.center) (e0) {$E_0$};
+  \node[expert] at ([xshift=0.55cm]g0.center) (e1) {$E_1$};
+
+  \node[gpu, right=1.2cm of g0] (g1) {};
+  \node[above=-0.1cm of g1, font=\footnotesize\bfseries, color=defblue] {GPU 1};
+  \node[expert] at ([xshift=-0.55cm]g1.center) (e2) {$E_2$};
+  \node[expert] at ([xshift=0.55cm]g1.center) (e3) {$E_3$};
+
+  \node[gpu, right=1.2cm of g1] (g2) {};
+  \node[above=-0.1cm of g2, font=\footnotesize\bfseries, color=defblue] {GPU 2};
+  \node[expert] at ([xshift=-0.55cm]g2.center) (e4) {$E_4$};
+  \node[expert] at ([xshift=0.55cm]g2.center) (e5) {$E_5$};
+
+  \node[gpu, right=1.2cm of g2] (g3) {};
+  \node[above=-0.1cm of g3, font=\footnotesize\bfseries, color=defblue] {GPU 3};
+  \node[expert] at ([xshift=-0.55cm]g3.center) (e6) {$E_6$};
+  \node[expert] at ([xshift=0.55cm]g3.center) (e7) {$E_7$};
+
+  % All-to-All arrows
+  \draw[arrow, color=redprimary, <->] (g0.east) -- (g1.west);
+  \draw[arrow, color=redprimary, <->] (g1.east) -- (g2.west);
+  \draw[arrow, color=redprimary, <->] (g2.east) -- (g3.west);
+
+  % Curved arrows for non-adjacent
+  \draw[arrow, color=accentgold, <->, bend left=25] (g0.north east) to (g2.north west);
+  \draw[arrow, color=accentgold, <->, bend left=25] (g1.north east) to (g3.north west);
+
+  % Label
+  \node[below=0.6cm of g1.south east, font=\footnotesize, color=textbody, align=center] {%
+    \textcolor{redprimary}{\textbf{All-to-All}}：token 按路由结果发送到目标专家所在卡\\
+    前向传播需要\textbf{两次} All-to-All（发送 + 接收结果）};
+\end{tikzpicture}
+\end{center}
+
+\textbf{Expert Parallelism 的前向传播流程}：
+
+\begin{enumerate}
+  \item 每张 GPU 持有 tensor shape $(B, T, D)$ 的局部数据；
+  \item 路由器为每个 token 分配目标专家 id；
+  \item \textbf{第一次 All-to-All}：将 token 发送到目标专家所在的 GPU；
+  \item 每张 GPU 在本地计算其持有的专家 FFN；
+  \item \textbf{第二次 All-to-All}：将计算结果发回原始 GPU。
+\end{enumerate}
+
+\begin{remark}
+\textbf{MegaBlocks} 是实现稀疏 MoE 的关键库，它将 MoE 实现为 block-sparse GEMM，避免了传统实现中 padding 和动态 reshape 的开销，显著提升了计算效率。
+\end{remark}
+
+\subsection{Upcycling: Dense to MoE / \cn{Upcycling：从 Dense 到 MoE}}
+\label{ch5:subsec:upcycling}
+
+从零训练 MoE 成本高且不稳定。\vocabterm{Upcycling}{上循环初始化} 提供了一种更高效的替代方案：先训练一个小型 Dense 模型，再将其 FFN 复制 $n$ 份作为 MoE 的初始化。
+
+% ── Upcycling 示意图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={draw, rounded corners=3pt, minimum width=3cm, minimum height=1cm, align=center, thick},
+  arrow/.style={-{Stealth[length=5pt]}, thick},
+]
+  \node[block, fill=lightblue] (dense) {Dense Model\\(预训练好的 FFN)};
+  \node[block, fill=lightgreen, right=3.5cm of dense] (moe) {MoE Model\\($n$ 个专家 + Router)};
+  \draw[arrow, color=redprimary] (dense) -- node[above, font=\scriptsize]{$\text{FFN} \xrightarrow{\text{copy } n \text{ times}}$ 初始化} (moe);
+
+  % Sub-experts
+  \node[draw, fill=lightyellow, rounded corners=2pt, minimum width=0.7cm, minimum height=0.35cm, font=\scriptsize] at ([xshift=-0.8cm, yshift=-0.15cm]moe.center) {$E_1$};
+  \node[draw, fill=lightyellow, rounded corners=2pt, minimum width=0.7cm, minimum height=0.35cm, font=\scriptsize] at ([xshift=0cm, yshift=-0.15cm]moe.center) {$E_2$};
+  \node[font=\scriptsize, color=textmuted] at ([xshift=0.6cm, yshift=-0.15cm]moe.center) {$\cdots$};
+  \node[draw, fill=lightyellow, rounded corners=2pt, minimum width=0.7cm, minimum height=0.35cm, font=\scriptsize] at ([xshift=1.1cm, yshift=-0.15cm]moe.center) {$E_n$};
+\end{tikzpicture}
+\end{center}
+
+\begin{example}{Upcycling Case Studies / \cn{Upcycling 案例}}{ch5:ex:upcycling}
+\begin{itemize}
+  \item \textbf{MiniCPM-MoE}：从 MiniCPM 1.8B 初始化，Top-2、8 个专家、约 4B 激活参数，520B token 继续训练。
+  \item \textbf{Qwen MoE}：从 Qwen 1.8B 初始化，Top-4、60 个路由专家 + 4 个共享专家——首个大规模成功的 upcycling 案例。
+\end{itemize}
+\end{example}
+
+
+% ============================================================
+\section{DeepSeek MoE Evolution / \cn{DeepSeek MoE 演进}}
+\label{ch5:sec:deepseek}
+% ============================================================
+
+DeepSeek 系列是理解 MoE 技术迭代的最佳案例。从 V1 到 V3，每一代都在路由策略、专家设计和负载均衡上做出了显著改进。
+
+\subsection{DeepSeek V1 (2024.01)}
+\label{ch5:subsec:dsv1}
+
+\begin{itemize}
+  \item \textbf{规模}：16B 总参数 / 2.8B 激活参数
+  \item \textbf{专家配置}：64 个路由专家（细粒度比例 1/4）+ 2 个共享专家
+  \item \textbf{路由}：Top-6，Gate-before-TopK
+  \item \textbf{均衡}：标准辅助损失（专家级 + 设备级均衡）
+  \item \textbf{意义}：首次验证细粒度专家 + 共享专家的收益，模型性能达到同规模 Dense 模型的 95\%+
+\end{itemize}
+
+\subsection{DeepSeek V2 (2024.05)}
+\label{ch5:subsec:dsv2}
+
+\begin{itemize}
+  \item \textbf{规模}：236B 总参数 / 21B 激活参数
+  \item \textbf{专家配置}：160 个路由专家（比例 1/10）+ 2 个共享专家
+  \item \textbf{路由}：Top-M device routing——先选 $M$ 个活跃设备，再在其中选 Top-6 专家，限制通信成本
+  \item \textbf{均衡}：新增通信双向均衡损失，防止某卡一直"发多收少"
+  \item \textbf{其他创新}：引入 MLA（Multi-head Latent Attention），显著减小 KV cache
+\end{itemize}
+
+\subsection{DeepSeek V3 (2024.12)}
+\label{ch5:subsec:dsv3}
+
+\begin{itemize}
+  \item \textbf{规模}：671B 总参数 / 37B 激活参数
+  \item \textbf{专家配置}：256 个路由专家（比例 1/14）+ 1 个共享专家
+  \item \textbf{路由}：Top-8，使用 Sigmoid + TopK + 归一化（不再是 softmax），让门控权重更解耦
+  \item \textbf{均衡}：Aux-Loss-Free，使用动态 bias 反馈
+  \item \textbf{其他创新}：MTP（Multi-Token Prediction）加速推理、FP8 训练
+\end{itemize}
+
+% ── DeepSeek 演进趋势图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  version/.style={draw, rounded corners=5pt, minimum width=3.2cm, minimum height=2.2cm, thick, align=left, text width=2.8cm, font=\scriptsize},
+  arrow/.style={-{Stealth[length=5pt]}, very thick, color=redprimary},
+]
+  % V1
+  \node[version, fill=lightblue] (v1) {%
+    \textbf{\normalsize V1}\\[2pt]
+    64 experts\\
+    Top-6\\
+    2 shared\\
+    Aux loss\\
+    16B / 2.8B
+  };
+
+  % V2
+  \node[version, fill=lightgreen, right=1.5cm of v1] (v2) {%
+    \textbf{\normalsize V2}\\[2pt]
+    160 experts\\
+    Top-6\\
+    2 shared\\
+    + Device bal.\\
+    236B / 21B
+  };
+
+  % V3
+  \node[version, fill=lightyellow, right=1.5cm of v2] (v3) {%
+    \textbf{\normalsize V3}\\[2pt]
+    256 experts\\
+    Top-8\\
+    1 shared\\
+    Aux-loss-free\\
+    671B / 37B
+  };
+
+  % Arrows
+  \draw[arrow] (v1) -- (v2);
+  \draw[arrow] (v2) -- (v3);
+
+  % Trend annotations
+  \node[below=0.8cm of v1, font=\scriptsize, color=defblue, align=center] {专家多、共享多\\硬辅助损失};
+  \node[below=0.8cm of v2, font=\scriptsize, color=thmgreen, align=center] {专家更多\\设备级均衡};
+  \node[below=0.8cm of v3, font=\scriptsize, color=exorange, align=center] {专家最多、共享最少\\软反馈均衡};
+\end{tikzpicture}
+\end{center}
+
+\begin{keypoint}
+\textbf{DeepSeek MoE 三代演进的三个规律}：
+\begin{enumerate}
+  \item \textbf{专家越来越多、越来越细}：$64 \to 160 \to 256$，细粒度比例 $1/4 \to 1/10 \to 1/14$
+  \item \textbf{共享专家收敛为 1 个}：$2 \to 2 \to 1$——共享专家的作用被逐渐弱化
+  \item \textbf{负载均衡从硬损失转向软反馈}：标准辅助损失 $\to$ 设备级均衡 $\to$ 动态 bias 反馈
+\end{enumerate}
+\end{keypoint}
+
+
+% ============================================================
+\section{Representative Models / \cn{代表模型概览}}
+\label{ch5:sec:models}
+% ============================================================
+
+本节简要介绍 MoE 领域的几个里程碑模型。
+
+\begin{example}{Switch Transformer (Fedus et al., 2022)}{ch5:ex:switch}
+Google 提出的最具影响力的现代 MoE 方案之一。核心创新：
+\begin{itemize}
+  \item \textbf{Top-1 路由}：每个 token 只选择 1 个专家，最大化稀疏性
+  \item 提出了标准的辅助损失公式 $\mathcal{L}_{\text{aux}} = \alpha N \sum f_i P_i$
+  \item 引入 \vocabterm{capacity factor}{容量因子} 控制每个专家的 token 处理上限
+  \item 在同 FLOPs 下，训练速度比 dense T5 快约 $7\times$
+\end{itemize}
+\end{example}
+
+\begin{example}{Mixtral 8$\times$7B (Mistral AI, 2024)}{ch5:ex:mixtral}
+开源 MoE 的标志性模型：
+\begin{itemize}
+  \item 8 个专家、每个约 7B 参数，Top-2 路由
+  \item 总参数 46.7B，激活参数约 12.9B
+  \item 在多个基准上接近或超过 LLaMA 2 70B（5$\times$ 以上激活参数）
+  \item 使用 Gate-after-TopK 归一化
+\end{itemize}
+\end{example}
+
+\begin{example}{OLMoE (AI2, 2024)}{ch5:ex:olmoe}
+最透明的开源 MoE 训练报告：
+\begin{itemize}
+  \item 64 个路由专家，Top-8，无共享专家
+  \item 细粒度比例 1/8
+  \item 公开了完整的训练日志、消融实验和超参数选择过程
+  \item 验证了 MoE 约 $7\times$ 训练加速的结论
+\end{itemize}
+\end{example}
+
+
+% ============================================================
+\section{Summary / \cn{本章小结}}
+\label{ch5:sec:summary}
+% ============================================================
+
+\begin{examtip}[本章要点回顾]
+\begin{enumerate}
+  \item MoE 是\textbf{固定 FLOPs、扩展参数}的工程方案。通过条件计算，将增加模型容量和增加计算成本解耦。
+  \item MoE 的三个设计维度：\textbf{路由策略}（Top-$k$ 主流）、\textbf{专家规模}（细粒度 + 共享）、\textbf{训练目标}（辅助损失 $\to$ aux-loss-free）。
+  \item 训练的核心挑战是\textbf{饿死问题}——三种技术路线中，只有启发式辅助损失及其变体（动态 bias）在实践中存活。
+  \item DeepSeek 三代演进是最佳学习案例：专家越来越多、共享越来越少、均衡越来越软。
+  \item 2024--2025 年开源顶尖模型基本都是 MoE：LLaMA 4 Maverick、Qwen MoE、DeepSeek V3、OLMoE。
+  \item 工程关键：Expert Parallelism + All-to-All 通信 + MegaBlocks 库。Upcycling 是降低训练成本的有效手段。
+\end{enumerate}
+\end{examtip}
+
+
+% ============================================================
+\section{Exercises / \cn{练习题}}
+\label{ch5:sec:exercises}
+% ============================================================
+
+\begin{exercise}{MoE Parameter Counting / \cn{MoE 参数计算}}{ch5:ex:param-count}
+一个 MoE 层包含 $N=64$ 个路由专家和 $k_s=2$ 个共享专家，每个专家是一个 SwiGLU FFN（隐藏维度 $D=4096$，中间维度 $F=\frac{8}{3}D$）。路由器是一个线性层 $W_g \in \R^{D \times N}$。
+
+\begin{enumerate}
+  \item 计算单个专家 FFN 的参数量。
+  \item 计算整个 MoE 层的总参数量（含路由器和共享专家）。
+  \item 若 Top-$k=8$，计算每个 token 的激活参数量和 FLOPs。
+  \item 与一个等价 dense FFN 相比，模型容量扩大了多少倍？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item SwiGLU FFN 参数量 = $3 \times D \times F = 3 \times 4096 \times \frac{8}{3} \times 4096 = 3 \times 4096 \times 10923 \approx 134.2\text{M}$
+
+  实际上 $F = \lfloor \frac{8}{3} \times 4096 \rfloor = 10922$（取整），所以单个专家参数量 $\approx 3 \times 4096 \times 10922 \approx 134.2\text{M}$。
+
+  \item 总参数 = $64 \times 134.2\text{M}$ (路由专家) $+ 2 \times 134.2\text{M}$ (共享专家) $+ 4096 \times 64$ (路由器) $\approx 8.85\text{B}$。
+
+  \item 每个 token 激活：$(8 + 2) \times 134.2\text{M} = 1.342\text{B}$ 参数。FLOPs $\approx 2 \times 1.342\text{B} = 2.684\text{B}$（矩阵乘法）。
+
+  \item 等价 dense FFN 参数 = $1.342\text{B}$（与激活参数相同），模型容量扩大约 $8.85 / 1.342 \approx 6.6\times$。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{Auxiliary Loss Analysis / \cn{辅助损失分析}}{ch5:ex:aux-loss}
+考虑一个有 $N=4$ 个专家的 MoE，Top-$k=1$，batch 大小 $B=8$。假设当前 batch 的路由结果为：
+\begin{center}
+\begin{tabular}{@{}l c c c c c c c c@{}}
+\toprule
+Token & 1 & 2 & 3 & 4 & 5 & 6 & 7 & 8 \\
+\midrule
+$\text{Expert}$ & 1 & 1 & 1 & 1 & 2 & 1 & 1 & 3 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{enumerate}
+  \item 计算每个专家的频率 $f_i$。
+  \item 假设平均门控概率 $P = (0.4, 0.3, 0.2, 0.1)$，计算辅助损失 $\mathcal{L}_{\text{aux}}$（取 $\alpha = 0.01$）。
+  \item 分析如果没有辅助损失，这个路由分布会如何演化。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item $f_1 = 6/8 = 0.75$，$f_2 = 1/8 = 0.125$，$f_3 = 1/8 = 0.125$，$f_4 = 0/8 = 0$。注意 $\sum f_i = 1$（因为 $k=1$）。
+
+  \item $\mathcal{L}_{\text{aux}} = 0.01 \times 4 \times (0.75 \times 0.4 + 0.125 \times 0.3 + 0.125 \times 0.2 + 0 \times 0.1)$
+  $= 0.04 \times (0.3 + 0.0375 + 0.025 + 0) = 0.04 \times 0.3625 = 0.0145$。
+
+  \item 没有辅助损失时，Expert 1 因为被选择最多而获得最多梯度更新，参数会被优化得更好。路由器也会学到 Expert 1 "更好"，进一步增加 $P_1$ 和 $f_1$。Expert 4 永远得不到梯度，彻底饿死。最终退化为只有 Expert 1 工作的 dense 模型。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{Design a MoE Configuration / \cn{设计 MoE 配置}}{ch5:ex:design}
+你需要设计一个 MoE 模型，要求：
+\begin{itemize}
+  \item 总参数量约 100B
+  \item 每 token 激活参数约 10B
+  \item 使用细粒度专家设计
+\end{itemize}
+
+请给出你的专家数量 $N$、激活数 $k$、是否使用共享专家、以及门控方式的选择，并说明理由。
+\end{exercise}

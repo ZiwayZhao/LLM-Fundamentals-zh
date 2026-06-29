@@ -1,0 +1,1000 @@
+% ============================================================
+% 第2章 数学工具 / Mathematical Tools
+% Source: Notion notes "Mathy things" section
+% ============================================================
+
+\chapter{Mathematical Tools / \cn{数学工具}}
+\label{ch2:main}
+
+\begin{examtip}[本章知识要点]
+本章涵盖大语言模型中常用的数学工具，包括：
+\begin{itemize}
+  \item \textbf{信息论}：交叉熵、KL 散度、熵及其在语言模型损失函数中的应用
+  \item \textbf{数值稳定性}：溢出/下溢问题、稳定 softmax、log-sum-exp 技巧、在线 softmax
+  \item \textbf{基础统计}：$p$ 值、KS 检验、卡方检验、$t$ 检验、ANOVA、相关性检验
+  \item \textbf{采样中的梯度流}：Gumbel-Max 技巧、Gumbel-Softmax、直通估计器
+  \item \textbf{理论计算机科学}：正则语言、上下文无关语言、Chomsky 层次结构
+\end{itemize}
+\end{examtip}
+
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch2:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+Cross Entropy & 交叉熵 & 衡量两个分布之间差异的度量 \\
+KL Divergence & KL 散度 & 一个分布偏离另一个分布的程度 \\
+Entropy & 熵 & 分布自身的不确定性 \\
+Numerical Stability & 数值稳定性 & 避免浮点运算中的溢出和下溢 \\
+Overflow & 溢出 & 数值超出浮点表示范围 \\
+Underflow & 下溢 & 数值过小而被截断为零 \\
+Log-Sum-Exp & 对数-求和-指数 & 一种数值稳定的计算技巧 \\
+Online Softmax & 在线 Softmax & 单次遍历计算 softmax 的算法 \\
+$p$-value & $p$ 值 & 在零假设下观察到当前数据的概率 \\
+Gumbel-Max Trick & Gumbel-Max 技巧 & 通过噪声实现分类采样 \\
+Gumbel-Softmax & Gumbel-Softmax & 可微分的近似离散采样 \\
+Straight-Through Estimator & 直通估计器 & 通过不可微操作传递梯度的方法 \\
+Regular Language & 正则语言 & 可被有限状态机识别的语言 \\
+Context-Free Language & 上下文无关语言 & 可被下推自动机识别的语言 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{Information Theory / \cn{信息论}}
+\label{ch2:sec:info-theory}
+% ============================================================
+
+信息论为理解语言模型的训练目标提供了核心框架。本节介绍三个基本概念——交叉熵、KL 散度和熵——以及它们之间的关系。
+
+% ── 交叉熵 ──
+\subsection{Cross Entropy / \cn{交叉熵}}
+\label{ch2:subsec:cross-entropy}
+
+\begin{definition}{Cross Entropy / 交叉熵}{ch2:def:cross-entropy}
+给定真实分布 $p$ 和模型分布 $q$，\vocabterm{cross entropy}{交叉熵} 定义为：
+\[
+  \operatorname{CE}(p, q) = -\mathbb{E}_p[\log q]
+  = -\sum_{x \in \mathcal{X}} p(x) \log q(x)
+\]
+直觉上，交叉熵衡量的是：如果真实数据服从分布 $p$，但我们使用分布 $q$ 来编码，平均需要多少比特（或纳特）。
+\end{definition}
+
+% ── KL 散度 ──
+\subsection{KL Divergence / \cn{KL 散度}}
+\label{ch2:subsec:kl-divergence}
+
+\begin{definition}{KL Divergence / KL 散度}{ch2:def:kl-divergence}
+\vocabterm{KL divergence}{KL 散度}（也称为相对熵）衡量分布 $p$ 和 $q$ 之间的差异：
+\[
+  \operatorname{KL}(p \| q) = \sum_{x \in \mathcal{X}} p(x)(\log p(x) - \log q(x))
+\]
+KL 散度总是非负的，且当且仅当 $p = q$ 时为零。注意 KL 散度是不对称的：$\operatorname{KL}(p \| q) \neq \operatorname{KL}(q \| p)$。
+\end{definition}
+
+% ── 熵 ──
+\subsection{Entropy / \cn{熵}}
+\label{ch2:subsec:entropy}
+
+\begin{definition}{Entropy / 熵}{ch2:def:entropy}
+\vocabterm{entropy}{熵} 是分布 $p$ 自身不确定性的度量：
+\[
+  H(p) = -\sum_{x \in \mathcal{X}} p(x) \log p(x)
+\]
+\end{definition}
+
+当分布由 logits $x_i$ 参数化时，熵还有另一种常见的计算形式：
+\[
+  H(p) = \log \sum_i e^{x_i}
+  - \underbrace{\frac{\sum_i e^{x_i} x_i}{\sum_i e^{x_i}}}_{\mathbb{E}[x]}
+\]
+
+\begin{keypoint}
+熵是分布 $p$ 的\textbf{固有属性}。均匀分布的熵最高（最大不确定性），集中在单点的分布熵为零（完全确定）。
+\end{keypoint}
+
+% ── 二元熵图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=10cm, height=6.5cm,
+  xlabel={$p$},
+  ylabel={$H(p)$},
+  xmin=0, xmax=1,
+  ymin=0, ymax=0.75,
+  grid=major,
+  grid style={draw=borderwarm, thin},
+  axis lines=left,
+  axis line style={draw=textmain},
+  tick label style={color=textbody},
+  label style={color=textmain, font=\small},
+  title={\textbf{Binary Entropy Function / \cn{二元熵函数}}},
+  title style={color=defblue, font=\bfseries\small},
+]
+\addplot[
+  color=redprimary,
+  line width=1.5pt,
+  smooth,
+  domain=0.01:0.99,
+  samples=100,
+] {-x*ln(x)/ln(2) - (1-x)*ln(1-x)/ln(2)};
+\node[color=textbody, font=\small] at (axis cs:0.5,0.62) {$H(p) = -p\log_2 p - (1-p)\log_2(1-p)$};
+\node[color=redprimary, font=\footnotesize] at (axis cs:0.5,0.05) {$p=0.5$ 时熵最大};
+\end{axis}
+\end{tikzpicture}
+\caption{二元熵函数 $H(p)$。当 $p=0.5$（均匀分布）时熵达到最大值 1 bit，当 $p=0$ 或 $p=1$ 时熵为 0（完全确定）。}
+\label{ch2:fig:binary-entropy}
+\end{figure}
+
+% ── 三者关系 ──
+\subsection{Relationship / \cn{三者关系}}
+\label{ch2:subsec:ce-kl-h-relation}
+
+\begin{theorem}{CE = KL + H / 交叉熵分解定理}{ch2:thm:ce-decomposition}
+交叉熵等于 KL 散度加上真实分布的熵：
+\[
+  \operatorname{CE}(p, q) = \operatorname{KL}(p \| q) + H(p)
+\]
+\end{theorem}
+
+\begin{solution}
+\begin{align*}
+\operatorname{KL}(p \| q)
+&= \sum_{x \in \mathcal{X}} p(x)(\log p(x) - \log q(x)) \\
+&= \sum_{x \in \mathcal{X}} p(x)\log p(x)
+   - \sum_{x \in \mathcal{X}} p(x)\log q(x) \\
+&= -H(p) + \operatorname{CE}(p, q)
+\end{align*}
+移项即得 $\operatorname{CE}(p, q) = \operatorname{KL}(p \| q) + H(p)$。
+\end{solution}
+
+\begin{remark}
+这个分解有重要的实际意义：当我们训练语言模型时，真实分布 $p$ 是固定的，因此 $H(p)$ 是常数。最小化交叉熵等价于最小化 KL 散度——即让模型分布 $q$ 尽可能接近真实分布 $p$。
+\end{remark}
+
+% ── KL 散度几何直觉图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=11cm, height=6.5cm,
+  xlabel={$x$},
+  ylabel={\text{概率密度}},
+  xmin=-4, xmax=6,
+  ymin=0, ymax=0.45,
+  grid=major,
+  grid style={draw=borderwarm, thin},
+  axis lines=left,
+  axis line style={draw=textmain},
+  tick label style={color=textbody},
+  label style={color=textmain, font=\small},
+  title={\textbf{KL Divergence Intuition / \cn{KL 散度几何直觉}}},
+  title style={color=defblue, font=\bfseries\small},
+  legend style={at={(0.97,0.95)}, anchor=north east, font=\small, draw=borderwarm},
+]
+% p(x) - standard normal
+\addplot[
+  color=defblue,
+  line width=1.8pt,
+  smooth,
+  domain=-4:6,
+  samples=80,
+] {exp(-x*x/2) / sqrt(2*3.14159)};
+\addlegendentry{$p(x)$: 真实分布}
+
+% q(x) - shifted normal
+\addplot[
+  color=redprimary,
+  line width=1.8pt,
+  smooth,
+  dashed,
+  domain=-4:6,
+  samples=80,
+] {exp(-(x-1.5)*(x-1.5)/(2*1.5*1.5)) / (1.5*sqrt(2*3.14159))};
+\addlegendentry{$q(x)$: 模型分布}
+
+% shaded area between
+\addplot[
+  fill=redprimary,
+  fill opacity=0.12,
+  draw=none,
+  domain=-3:5,
+  samples=60,
+] {exp(-x*x/2) / sqrt(2*3.14159)} \closedcycle;
+
+\draw[-{Stealth[length=4pt]}, thick, color=accentgold]
+  (axis cs:0, 0.35) -- (axis cs:1.5, 0.35)
+  node[midway, above, font=\footnotesize, color=accentgold] {$\operatorname{KL}(p\|q)$};
+
+\end{axis}
+\end{tikzpicture}
+\caption{KL 散度的几何直觉。$\operatorname{KL}(p \| q)$ 衡量用 $q$ 近似 $p$ 时的信息损失。两个分布越接近，KL 散度越小。}
+\label{ch2:fig:kl-divergence-intuition}
+\end{figure}
+
+
+% ── 交叉熵损失 ──
+\subsection{Cross-Entropy Loss / \cn{交叉熵损失}}
+\label{ch2:subsec:ce-loss}
+
+\begin{definition}{Cross-Entropy Loss / 交叉熵损失}{ch2:def:ce-loss}
+在语言模型中，当目标分布是 one-hot 分布时，\vocabterm{cross-entropy loss}{交叉熵损失} 就是下一个 token 的负对数似然：
+\[
+  \mathcal{L}(x) = -\sum_{t=1}^{T} \log p(x_t \mid x_{<t})
+\]
+此时交叉熵损失也等价于 KL 散度（因为 one-hot 分布的熵为零）。
+\end{definition}
+
+\begin{remark}
+在 PyTorch 中实现交叉熵损失时，如果使用 \texttt{F.cross\_entropy()}，logits 和 labels 的偏移（shift）是在内部处理的：
+\begin{lstlisting}[language=Python]
+loss = F.cross_entropy(
+    logits.view(-1, vocab_size),
+    targets.view(-1),
+    ignore_index=pad_idx
+)
+\end{lstlisting}
+也可以手动实现：
+\begin{lstlisting}[language=Python]
+shift_logits = logits[:, :-1, :]
+shift_labels = input_ids[:, 1:]
+logprobs = F.log_softmax(shift_logits, dim=-1)
+token_logprobs = logprobs.gather(
+    index=shift_labels.unsqueeze(-1), dim=-1
+).squeeze(-1)
+# build loss mask
+masked_logprobs = -token_logprobs * mask.float()
+loss = masked_logprobs.sum() / mask.sum()
+\end{lstlisting}
+\end{remark}
+
+
+% ============================================================
+\section{Numerical Stability / \cn{数值稳定性}}
+\label{ch2:sec:numerical-stability}
+% ============================================================
+
+浮点运算中有三种常见的数值问题需要关注：
+
+\begin{warningbox}[数值稳定性的三大陷阱]
+\begin{enumerate}
+  \item $\exp(x)$ 当 $x$ 较大时 $\to$ \textbf{溢出}（overflow）至 $\infty$
+  \item $\log(x)$ 当 $x$ 接近 $0$ 时 $\to$ \textbf{下溢}（underflow）至 $-\infty$（$\log(0) = -\infty$）
+  \item $\log(x)$ 当 $x$ 接近 $1$ 时 $\to$ \textbf{精度损失}（$\log(1) = 0$）
+\end{enumerate}
+\end{warningbox}
+
+% ── 数值溢出/下溢示意图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=1.2cm,
+  box/.style={draw=defblue, fill=lightblue, rounded corners=4pt,
+    minimum width=3.2cm, minimum height=1.1cm, align=center,
+    font=\small, text=textmain},
+  dangerbox/.style={draw=redprimary, fill=bgaccent, rounded corners=4pt,
+    minimum width=3.2cm, minimum height=1.1cm, align=center,
+    font=\small, text=redprimary},
+  arrow/.style={-{Stealth[length=4pt]}, thick, color=textmuted},
+]
+% Left: overflow
+\node[box] (exp) {$\exp(x)$};
+\node[dangerbox, below=0.8cm of exp] (overflow) {\textbf{Overflow}\\$x > 88$ (float32)\\$\exp(x) \to \infty$};
+\draw[arrow] (exp) -- (overflow) node[midway, right, font=\footnotesize, color=textmuted] {$x$ 较大};
+
+% Middle: underflow
+\node[box, right=2.5cm of exp] (log0) {$\log(x)$};
+\node[dangerbox, below=0.8cm of log0] (underflow) {\textbf{Underflow}\\$x \approx 0$\\$\log(x) \to -\infty$};
+\draw[arrow] (log0) -- (underflow) node[midway, right, font=\footnotesize, color=textmuted] {$x \to 0$};
+
+% Right: precision
+\node[box, right=2.5cm of log0] (log1) {$\log(x)$};
+\node[dangerbox, below=0.8cm of log1] (precision) {\textbf{Precision Loss}\\$x \approx 1$\\$\log(1) = 0$};
+\draw[arrow] (log1) -- (precision) node[midway, right, font=\footnotesize, color=textmuted] {$x \to 1$};
+
+% Solution arrows
+\node[draw=thmgreen, fill=lightgreen, rounded corners=4pt,
+  minimum width=10cm, minimum height=0.9cm, align=center,
+  font=\small\bfseries, text=thmgreen,
+  below=1.2cm of underflow] (solution)
+  {Solution: 减去最大值 $x_{\max}$ 使指数运算安全};
+\draw[-{Stealth[length=3pt]}, thmgreen, thick] (overflow.south) |- (solution.west);
+\draw[-{Stealth[length=3pt]}, thmgreen, thick] (underflow) -- (solution);
+\draw[-{Stealth[length=3pt]}, thmgreen, thick] (precision.south) |- (solution.east);
+\end{tikzpicture}
+\caption{浮点运算中的三种数值问题及其通用解决策略：减去最大值以确保指数运算在安全范围内。}
+\label{ch2:fig:numerical-issues}
+\end{figure}
+
+
+% ── 稳定 Softmax ──
+\subsection{Stable Softmax / \cn{稳定 Softmax}}
+\label{ch2:subsec:stable-softmax}
+
+直接计算 $\text{softmax}(x)_i = \frac{e^{x_i}}{\sum_j e^{x_j}}$ 是不稳定的，因为对于较大的 $x_i$，$\exp(x_i)$ 会溢出。
+
+\begin{theorem}{Softmax Shift Invariance / Softmax 平移不变性}{ch2:thm:softmax-invariance}
+Softmax 对输入加减常数具有不变性。对任意常数 $c$：
+\[
+  \text{softmax}(x)_i = \text{softmax}(x - c)_i
+\]
+\end{theorem}
+
+\begin{solution}
+\begin{align*}
+\text{softmax}(x)_i
+&= \frac{e^{x_i}}{\sum_j e^{x_j}} \\
+&= \frac{e^{x_i - c} \cdot e^c}{\sum_j e^{x_j - c} \cdot e^c} \\
+&= \frac{e^{x_i - c} \cdot e^c}{e^c \cdot \sum_j e^{x_j - c}} \\
+&= \frac{e^{x_i - c}}{\sum_j e^{x_j - c}} \\
+&= \text{softmax}(x - c)_i
+\end{align*}
+\end{solution}
+
+利用这一性质，选取 $c = x_{\max} = \max_i x_i$，可以确保指数项中最大的值为 $e^0 = 1$，从而避免溢出：
+
+\begin{keypoint}
+\textbf{数值稳定的 Softmax}：
+\[
+  \text{softmax}(x)_i = \frac{e^{x_i - x_{\max}}}{\sum_j e^{x_j - x_{\max}}}
+\]
+其中 $x_{\max} = \max_j x_j$。减去最大值后，最大的指数项为 $e^0 = 1$，不会溢出。
+\end{keypoint}
+
+
+% ── 稳定 Log-Softmax ──
+\subsection{Stable Log-Softmax / \cn{稳定 Log-Softmax}}
+\label{ch2:subsec:stable-log-softmax}
+
+直接计算 $\log(\text{softmax}(x))$ 也存在问题：低概率类别的 softmax 输出接近 0，对其取对数会导致下溢。
+
+解决方法是利用恒等变换，避免 softmax 值的中间计算：
+\begin{align*}
+\log(\text{softmax}(x))_i
+&= \log \frac{e^{x_i}}{\sum_j e^{x_j}} \\
+&= \log e^{x_i} - \log \sum_j e^{x_j} \\
+&= x_i - \log \sum_j e^{x_j}
+\end{align*}
+
+即 $\log\text{-softmax}(x)_i = x_i - \text{logsumexp}(x)$，其中 $\text{logsumexp}$ 本身可以稳定计算（见下一节），从而完全避免了极小概率的中间值。
+
+
+% ── 稳定 LogSumExp ──
+\subsection{Stable LogSumExp / \cn{稳定 LogSumExp}}
+\label{ch2:subsec:stable-logsumexp}
+
+\begin{definition}{LogSumExp}{ch2:def:logsumexp}
+$\text{logsumexp}(x) = \log \sum_i e^{x_i}$ 是一个在机器学习中广泛使用的运算。
+直接计算存在三个不稳定因素：
+\begin{itemize}
+  \item 任何较大的 $x_i$ 都会导致 $\exp(x_i)$ 溢出（例如 float32 中 $x_i \approx 88$ 即溢出）
+  \item 若所有 $x_i$ 都非常负，则 $\sum e^{x_i} \approx 0$，导致 $\log(0) = -\infty$
+  \item 若求和结果接近 1，则 $\log(1)$ 附近存在精度问题
+\end{itemize}
+\end{definition}
+
+\begin{keypoint}
+核心思路：通过减去一个常数使 $x_i$ 变小，然后在最后把常数加回来。
+\end{keypoint}
+
+\begin{theorem}{Stable LogSumExp / 稳定 LogSumExp}{ch2:thm:stable-logsumexp}
+\[
+  \log \sum_i e^{x_i}
+  = x_{\max} + \log \sum_i e^{x_i - x_{\max}}
+\]
+其中 $x_{\max} = \max_j x_j$。
+\end{theorem}
+
+\begin{solution}
+\begin{align*}
+\log \sum_i e^{x_i}
+&= \log \sum_i \left( e^{x_i - x_{\max}} \cdot e^{x_{\max}} \right) \\
+&= \log \left( e^{x_{\max}} \sum_i e^{x_i - x_{\max}} \right) \\
+&= \log e^{x_{\max}} + \log \sum_i e^{x_i - x_{\max}} \\
+&= x_{\max} + \log \sum_i e^{x_i - x_{\max}}
+\end{align*}
+\end{solution}
+
+稳定性分析：
+\begin{itemize}
+  \item 最大的指数项为 $e^{0} = 1$（当 $x_i = x_{\max}$ 时），不会溢出
+  \item 求和至少为 1，因此不会出现 $\log(0)$ 的下溢
+\end{itemize}
+
+\begin{templatebox}[数值稳定性通用法则]
+当需要使涉及 $e^x$ 的表达式数值稳定时，一个标准的技巧是乘以 $e^{-m}$（其中 $m$ 是一个大数，通常选择 $m = x_{\max}$），然后看哪些项"存活"下来。
+\end{templatebox}
+
+
+% ── 在线 Softmax ──
+\subsection{Online Softmax / \cn{在线 Softmax}}
+\label{ch2:subsec:online-softmax}
+
+朴素的稳定 softmax 需要\textbf{两次遍历}数据：第一次计算 $x_{\max}$，第二次计算分母 $\sum_j e^{x_j - x_{\max}}$。\vocabterm{Online Softmax}{在线 Softmax} 技巧将这两步融合为\textbf{单次遍历}。
+
+\begin{definition}{Online Softmax / 在线 Softmax}{ch2:def:online-softmax}
+维护两个运行状态量：
+\begin{itemize}
+  \item 运行最大值：$m_k = \max(x_1, \ldots, x_k)$
+  \item 运行（偏移后的）分母：$d_k = \sum_{j=1}^{k} e^{x_j - m_k}$
+\end{itemize}
+当遇到新元素 $x_{k+1}$ 时，更新规则为：
+\begin{align*}
+  m_{k+1} &\leftarrow \max(m_k,\; x_{k+1}) \\
+  d_{k+1} &\leftarrow d_k \cdot e^{m_k - m_{k+1}} + e^{x_{k+1} - m_{k+1}}
+\end{align*}
+\end{definition}
+
+\begin{solution}
+$d_{k+1}$ 更新规则的正确性证明：
+\begin{align*}
+d_{k+1}
+&= \sum_{j=1}^{k+1} e^{x_j - m_{k+1}} \\
+&= e^{x_{k+1} - m_{k+1}} + \sum_{j=1}^{k} e^{x_j - m_{k+1}}
+  & \text{分离最后一项} \\
+&= e^{x_{k+1} - m_{k+1}} + \sum_{j=1}^{k} e^{x_j - m_k + m_k - m_{k+1}}
+  & \text{代数变换} \\
+&= e^{x_{k+1} - m_{k+1}} + \sum_{j=1}^{k} e^{x_j - m_k} \cdot e^{m_k - m_{k+1}} \\
+&= e^{x_{k+1} - m_{k+1}} + e^{m_k - m_{k+1}} \underbrace{\sum_{j=1}^{k} e^{x_j - m_k}}_{d_k}
+  & \text{提取公因子} \\
+&= \underbrace{d_k \cdot e^{m_k - m_{k+1}}}_{\text{重新缩放旧项}}
+  + \underbrace{e^{x_{k+1} - m_{k+1}}}_{\text{新项}}
+\end{align*}
+注意：当最大值不变时 $m_k = m_{k+1}$，缩放因子 $e^{m_k - m_{k+1}} = 1$，更新退化为简单的累加。
+\end{solution}
+
+\begin{remark}
+如果最终目标是返回 softmax 值，还需要对 logits 做\textbf{第三次遍历}来计算 $e^{x_i - m_S} / d_S$。在线 softmax 将原来的前两次遍历融合为一次。
+\end{remark}
+
+% ── 在线加权求和（FlashAttention 应用）──
+\subsection{Online Weighted Sum / \cn{在线加权求和}}
+\label{ch2:subsec:online-weighted-sum}
+
+在线 softmax 技巧可以扩展到计算加权求和，这正是 \kw{FlashAttention} 的核心思想。给定 logits $x_i$ 和值向量 $v_i$，我们要计算：
+\[
+  o = \sum_i p_i v_i = \sum_i \frac{e^{x_i}}{\sum_j e^{x_j}} v_i
+  = \frac{\sum_i e^{x_i} v_i}{\sum_i e^{x_i}}
+\]
+
+在 FlashAttention 中，$o$ 对应每个查询 $q$ 的注意力输出，其中 $x_i = q \cdot k_i$，$v_i$ 是值向量。
+
+数值稳定版本在分子和分母同时乘以 $e^{-x_{\max}}$：
+\[
+  o = \frac{\sum_i e^{x_i - x_{\max}} v_i}{\sum_i e^{x_i - x_{\max}}}
+\]
+
+除了 $m_k$ 和 $d_k$ 之外，还需要维护运行中的分子 $o_k \in \mathbb{R}^H$（$H$ 是每个 $v_i$ 的维度，在 FlashAttention 中即 head dimension）：
+\[
+  o_k = \sum_{i=1}^{k} e^{x_i - m_k} v_i
+\]
+
+更新规则使用与 $d_k$ 相同的思路：
+\[
+  o_{k+1} = o_k \cdot e^{m_k - m_{k+1}} + e^{x_{k+1} - m_{k+1}} v_{k+1}
+\]
+
+处理完所有 $N$ 个 logits 后，得到 $(m_N, d_N, o_N)$，真正的注意力输出为 $o_N / d_N$。
+
+
+% ============================================================
+\section{Basic Statistics / \cn{基础统计}}
+\label{ch2:sec:basic-statistics}
+% ============================================================
+
+统计检验是评估模型性能差异是否显著的基本工具。
+
+\subsection{$p$-value / \cn{$p$ 值}}
+\label{ch2:subsec:p-value}
+
+\begin{definition}{$p$-value / $p$ 值}{ch2:def:p-value}
+\vocabterm{$p$-value}{$p$ 值}：在零假设成立的条件下，观察到当前数据（或更极端结果）的概率。
+\end{definition}
+
+\begin{warningbox}[常见误解]
+$p$ 值是\textbf{在零假设下数据出现的概率}，而不是\textbf{零假设正确的概率}。
+\begin{itemize}
+  \item 正确：$P(\text{data} \mid H_0)$
+  \item 错误：$P(H_0 \mid \text{data})$
+\end{itemize}
+\end{warningbox}
+
+\subsection{Comparing Groups / \cn{比较组间差异}}
+\label{ch2:subsec:comparing-groups}
+
+以下检验用于回答"这些组是否不同？"：
+
+\begin{definition}{Kolmogorov-Smirnov Test / KS 检验}{ch2:def:ks-test}
+\vocabterm{Kolmogorov-Smirnov test}{KS 检验}：给定两组\textbf{连续}变量的观测值，检验它们是否来自同一底层分布。通过测量两个样本的累积分布函数（CDF）之间的\textbf{最大垂直距离}来判断。
+\end{definition}
+
+\begin{definition}{Chi-Squared Test / 卡方检验}{ch2:def:chi-squared}
+\vocabterm{Chi-squared test}{卡方检验}：给定两组\textbf{分类}变量的观测值，检验它们是否来自同一底层分布。
+\end{definition}
+
+\begin{definition}{$t$-Test / $t$ 检验}{ch2:def:t-test}
+\vocabterm{$t$-test}{$t$ 检验}：检验两组连续观测值的\textbf{均值}是否不同。假设数据服从正态分布。
+
+有三种变体：
+\begin{itemize}
+  \item \textbf{单样本 $t$ 检验}：某组均值是否等于某个特定值
+  \item \textbf{双样本 $t$ 检验}：两组是否具有相同均值
+  \item \textbf{配对 $t$ 检验}：同一批对象上的两次测量是否存在系统性差异。本质上是对差值做单样本 $t$ 检验（差值为连续值），检验差值的均值是否显著不为 0。
+\end{itemize}
+\end{definition}
+
+\begin{definition}{ANOVA (F-test)}{ch2:def:anova}
+\vocabterm{ANOVA}{方差分析}（F 检验）：$t$ 检验向两组以上的推广。检验 $k$ 个组中是否有任何一组均值不同。
+\end{definition}
+
+\begin{definition}{McNemar's Test / McNemar 检验}{ch2:def:mcnemar}
+\vocabterm{McNemar's test}{McNemar 检验}：在\textbf{同一数据集}上比较\textbf{两个分类器}。这可能是在标准设置下（两个模型在同一测试集上评估，每个样本可以正确或错误）最合适的检验方法。
+\end{definition}
+
+\begin{remark}
+选择统计检验时的快速指南：
+\begin{itemize}
+  \item 连续变量，比较分布 $\to$ KS 检验
+  \item 分类变量，比较分布 $\to$ 卡方检验
+  \item 连续变量，比较均值（2组）$\to$ $t$ 检验
+  \item 连续变量，比较均值（$>$2组）$\to$ ANOVA
+  \item 两个分类器在同一数据集上 $\to$ McNemar 检验
+\end{itemize}
+\end{remark}
+
+\subsection{Testing Associations / \cn{检验变量关联性}}
+\label{ch2:subsec:testing-associations}
+
+以下检验用于回答"这些变量是否相关？"：
+
+\begin{definition}{Pearson Correlation / 皮尔逊相关}{ch2:def:pearson}
+\vocabterm{Pearson correlation test}{皮尔逊相关检验}：检验两个连续变量之间是否存在\textbf{线性}关系。返回相关系数 $r$ 和对应的 $p$ 值（$r$ 是否显著不为 0）。
+
+局限：完全忽略非线性关系——完美的抛物线关系会给出 $r \approx 0$。可以将其理解为在散点图上拟合一条直线。
+\end{definition}
+
+\begin{definition}{Spearman Correlation / 斯皮尔曼相关}{ch2:def:spearman}
+\vocabterm{Spearman correlation test}{斯皮尔曼相关检验}：与 Pearson 相同的思路，但衡量的是\textbf{单调}关联性。方法是先将两个变量转换为秩（最小值获得秩 1，依此类推），然后在秩上计算 Pearson 相关。重要的是\textbf{顺序}，而非具体数值。
+\end{definition}
+
+\begin{example}{Pearson vs.\ Spearman / 两种相关性的比较}{ch2:ex:pearson-vs-spearman}
+Pearson 与 Spearman 的主要区别：
+\begin{itemize}
+  \item Pearson 对异常值更敏感，Spearman 对异常值具有鲁棒性
+  \item Pearson 会低估非线性单调关系的强度
+  \item Pearson 的解释更清晰直观
+\end{itemize}
+\end{example}
+
+\begin{remark}
+\vocabterm{Mutual information}{互信息}可以捕捉两个变量之间的\textbf{任何}依赖关系，包括非线性的。但它严格来说不是一个统计检验。
+\end{remark}
+
+
+% ============================================================
+\section{Gradient Flow Through Sampling / \cn{采样中的梯度流}}
+\label{ch2:sec:gradient-sampling}
+% ============================================================
+
+离散采样操作（如 argmax）是不可微分的，这给端到端训练带来了挑战。本节介绍三种绕过这一问题的技巧。
+
+\subsection{Gumbel-Max Trick / \cn{Gumbel-Max 技巧}}
+\label{ch2:subsec:gumbel-max}
+
+\begin{definition}{Gumbel-Max Trick / Gumbel-Max 技巧}{ch2:def:gumbel-max}
+给定 logits $z_1, \ldots, z_k$，可以通过以下方式从对应的分类分布中采样：
+\begin{enumerate}
+  \item 从 $\operatorname{Gumbel}(0,1)$ 分布中独立采样噪声 $g_1, \ldots, g_k$
+  \item 取 $(z_1 + g_1, \ldots, z_k + g_k)$ 的 argmax
+\end{enumerate}
+结果等价于从 $\text{softmax}(z)$ 定义的分类分布中采样。
+\end{definition}
+
+
+\subsection{Gumbel-Softmax / \cn{Gumbel-Softmax}}
+\label{ch2:subsec:gumbel-softmax}
+
+\begin{definition}{Gumbel-Softmax}{ch2:def:gumbel-softmax}
+\vocabterm{Gumbel-Softmax}{Gumbel-Softmax} 将 Gumbel-Max 中的 argmax 替换为 softmax：
+\[
+  y = \operatorname{softmax}\!\left(\frac{z_1 + g_1, \ldots, z_k + g_k}{\tau}\right)
+\]
+其中 $\tau$ 是\vocabterm{temperature}{温度}参数。
+\end{definition}
+
+\begin{keypoint}
+Gumbel-Softmax 的核心价值不在于使运算可微分（普通 softmax 本身就是可微分的），而在于使运算\textbf{同时具有随机性和可微性}：
+\begin{itemize}
+  \item \textbf{普通 softmax}：$y = \operatorname{softmax}(\alpha)$ --- 确定性的（总是相同的软混合）
+  \item \textbf{真正的分类采样}：$y = \text{one\_hot}(\text{sample}(\operatorname{softmax}(\alpha)))$ --- 随机但不可微
+  \item \textbf{Gumbel-Softmax}：$y = \operatorname{softmax}((\alpha + G)/\tau)$ --- 随机（Gumbel 噪声）+ 近似离散（低温度）+ 可微分
+\end{itemize}
+你同时获得了\textbf{探索}（exploration）和\textbf{梯度}（gradients）！
+\end{keypoint}
+
+温度参数 $\tau$ 控制输出的"离散程度"：
+\begin{itemize}
+  \item \textbf{高温度} $\to$ 平滑的梯度，输出接近均匀分布
+  \item \textbf{低温度} $\to$ 输出接近离散的 one-hot 向量
+\end{itemize}
+
+% ── Gumbel-Softmax 温度效果图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=14cm, height=6cm,
+  bar width=8pt,
+  xlabel={\text{类别}},
+  ylabel={\text{概率}},
+  ymin=0, ymax=1.05,
+  xtick={1,2,3,4,5},
+  xticklabels={$z_1$, $z_2$, $z_3$, $z_4$, $z_5$},
+  legend style={at={(0.5,1.18)}, anchor=north, legend columns=3, font=\small, draw=borderwarm},
+  title={\textbf{Temperature Effect on Gumbel-Softmax / \cn{温度参数对 Gumbel-Softmax 的影响}}},
+  title style={color=defblue, font=\bfseries\small},
+  axis line style={draw=textmain},
+  tick label style={color=textbody},
+  label style={color=textmain, font=\small},
+  grid=major,
+  grid style={draw=borderwarm, thin},
+  ymajorgrids=true,
+  xmajorgrids=false,
+]
+% tau = 5.0 (high temperature - nearly uniform)
+\addplot[fill=lightblue, draw=defblue]
+  coordinates {(1,0.22) (2,0.24) (3,0.20) (4,0.18) (5,0.16)};
+\addlegendentry{$\tau=5.0$ (高温)}
+
+% tau = 1.0 (medium)
+\addplot[fill=lightyellow, draw=exorange]
+  coordinates {(1,0.05) (2,0.62) (3,0.18) (4,0.10) (5,0.05)};
+\addlegendentry{$\tau=1.0$ (中温)}
+
+% tau = 0.1 (low temperature - nearly one-hot)
+\addplot[fill=bgaccent, draw=redprimary]
+  coordinates {(1,0.00) (2,0.98) (3,0.01) (4,0.01) (5,0.00)};
+\addlegendentry{$\tau=0.1$ (低温)}
+\end{axis}
+\end{tikzpicture}
+\caption{Gumbel-Softmax 的温度效果。高温（$\tau=5.0$）产生接近均匀的分布；中温（$\tau=1.0$）保留概率差异；低温（$\tau=0.1$）接近 one-hot 向量。}
+\label{ch2:fig:gumbel-softmax-temperature}
+\end{figure}
+
+
+\subsection{Straight-Through Estimator / \cn{直通估计器}}
+\label{ch2:subsec:ste}
+
+\begin{definition}{Straight-Through Estimator (STE) / 直通估计器}{ch2:def:ste}
+\vocabterm{Straight-Through Estimator}{直通估计器} 的核心思想是：假装 $f$ 是恒等函数。
+\begin{itemize}
+  \item \textbf{前向传播}：$y = f(x)$（正常应用不可微函数）
+  \item \textbf{反向传播}：$\frac{\partial \mathcal{L}}{\partial x} = \frac{\partial \mathcal{L}}{\partial y}$（直接将上游梯度传递为下游梯度）
+\end{itemize}
+\end{definition}
+
+\begin{warningbox}[STE 的适用条件]
+如果 $f(x)$ 是单调递减的，STE 会给出\textbf{错误方向}的梯度信号。但 STE 通常应用于\textbf{单调递增}的操作（取整、量化、递增阶跃函数），此时梯度方向是正确的，即使大小可能不准确。
+\end{warningbox}
+
+\begin{example}{STE Applications / STE 的应用场景}{ch2:ex:ste-applications}
+STE 的常见应用：
+\begin{itemize}
+  \item \textbf{量化训练}：前向使用量化权重，反向传递梯度穿过量化操作
+  \item \textbf{硬采样}：前向使用 argmax 得到离散选择，反向使用 softmax 概率传递梯度
+  \item \textbf{二值化网络}：前向将权重二值化为 $\{-1, +1\}$，反向直接传递梯度
+\end{itemize}
+\end{example}
+
+
+% ============================================================
+\section{Theoretical CS / \cn{理论计算机科学}}
+\label{ch2:sec:theoretical-cs}
+% ============================================================
+
+理解形式语言理论可以帮助我们认识神经网络的表达能力边界。
+
+\subsection{Regular Languages / \cn{正则语言}}
+\label{ch2:subsec:regular-languages}
+
+\begin{definition}{Regular Language / 正则语言}{ch2:def:regular-language}
+\vocabterm{Regular language}{正则语言}是可以被\vocabterm{finite state machine}{有限状态机}（也称为\vocabterm{finite automaton}{有限自动机}）识别的语言。
+\end{definition}
+
+\begin{remark}
+有限语言（仅包含有限个字符串的语言）trivially 是正则的——只需要用足够多的状态来枚举所有合法字符串即可。
+\end{remark}
+
+\subsection{Context-Free Languages / \cn{上下文无关语言}}
+\label{ch2:subsec:context-free-languages}
+
+\begin{definition}{Context-Free Language / 上下文无关语言}{ch2:def:context-free-language}
+\vocabterm{Context-free language}{上下文无关语言}是可以被\vocabterm{pushdown automaton}{下推自动机}识别的语言——本质上是有限状态机加上一个\textbf{栈}（stack）。栈提供了无界的存储空间，但只能通过栈顶访问。
+\end{definition}
+
+\begin{remark}
+编程语言的语法正是基于上下文无关语言构建的：匹配括号、嵌套函数调用、平衡的 HTML 标签等都是典型的上下文无关语言结构。
+\end{remark}
+
+% ── Chomsky 层次图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  every node/.style={font=\small, text=textmain},
+]
+% Outermost: Recursively Enumerable
+\draw[thick, draw=textmuted, fill=bgmain, rounded corners=12pt]
+  (-5.2, -3.2) rectangle (5.2, 3.2);
+\node[font=\footnotesize, color=textmuted] at (3.8, 2.9) {Type-0: 递归可枚举语言};
+
+% Context-Sensitive
+\draw[thick, draw=accentgold, fill=lightyellow, rounded corners=10pt]
+  (-4.2, -2.5) rectangle (4.2, 2.5);
+\node[font=\footnotesize, color=accentgold] at (2.8, 2.2) {Type-1: 上下文相关语言};
+
+% Context-Free
+\draw[thick, draw=thmgreen, fill=lightgreen, rounded corners=8pt]
+  (-3.2, -1.8) rectangle (3.2, 1.8);
+\node[font=\footnotesize, color=thmgreen] at (1.7, 1.5) {Type-2: 上下文无关语言};
+\node[font=\footnotesize, color=thmgreen] at (0, -1.4) {识别器：下推自动机};
+
+% Regular
+\draw[thick, draw=defblue, fill=lightblue, rounded corners=6pt]
+  (-2.2, -1.0) rectangle (2.2, 1.0);
+\node[font=\small\bfseries, color=defblue] at (0, 0.5) {Type-3: 正则语言};
+\node[font=\footnotesize, color=defblue] at (0, -0.1) {识别器：有限状态机};
+\node[font=\footnotesize, color=defblue] at (0, -0.6) {例：$a^*b^*$, 正则表达式};
+
+% Examples on the side
+\node[font=\footnotesize, color=thmgreen, align=left] at (-2.5, -2.15) {例：$a^n b^n$, 括号匹配};
+
+\end{tikzpicture}
+\caption{Chomsky 层次结构。每一层严格包含内层的语言类。正则语言 $\subsetneq$ 上下文无关语言 $\subsetneq$ 上下文相关语言 $\subsetneq$ 递归可枚举语言。}
+\label{ch2:fig:chomsky-hierarchy}
+\end{figure}
+
+
+\subsection{ReLU RNN Can Encode DFA / \cn{ReLU RNN 可以编码 DFA}}
+\label{ch2:subsec:rnn-dfa}
+
+一个重要的理论结论是：\textbf{任何确定性有限自动机（DFA）都可以由一个 ReLU RNN 编码}。
+
+\begin{theorem}{ReLU RNN Encodes DFA / ReLU RNN 编码 DFA}{ch2:thm:rnn-dfa}
+给定一个 DFA，包含：
+\begin{itemize}
+  \item 状态集 $Q = \{q_1, \ldots, q_k\}$
+  \item 字母表 $\Sigma = \{\sigma_1, \ldots, \sigma_m\}$
+  \item 转移函数 $\delta: Q \times \Sigma \to Q$
+  \item 初始状态 $q_1$
+  \item 接受状态集 $F \subseteq Q$
+\end{itemize}
+可以构造一个隐藏维度为 $k$ 的 RNN，其中隐藏状态是当前状态的 one-hot 编码。
+\end{theorem}
+
+\begin{solution}
+构造方法：需要建立 $W_h \in \mathbb{R}^{k \times k}$，$W_x \in \mathbb{R}^{k \times m}$，$b \in \mathbb{R}^k$。
+
+对于每个转移 $\delta(q_i, \sigma_l) = q_j$，设置：
+\begin{itemize}
+  \item $(W_h)_{ji} = 1$
+  \item $(W_x)_{jl} = 1$
+  \item $b_j = -1$
+\end{itemize}
+
+RNN 的更新规则为 $h_{t+1} = \text{ReLU}(W_h h_t + W_x x_t + b)$。
+
+直觉：当状态 $q_i$ 激活（$h_t$ 的第 $i$ 个分量为 1）且输入为 $\sigma_l$ 时，$W_h h_t + W_x x_t$ 在第 $j$ 个分量上贡献 $1 + 1 = 2$，加上偏置 $-1$ 后得到 $1$，经过 ReLU 后保持为 $1$。其他不参与当前转移的分量为 $0$ 或负数，经过 ReLU 后为 $0$。
+\end{solution}
+
+\begin{remark}
+这一结果表明，具有足够隐藏维度的 ReLU RNN 至少能表达所有正则语言。但这是一个表达能力的\textbf{下界}——实际的 RNN 可能具有更强的能力（理论上甚至可以模拟图灵机，但需要无界精度）。
+\end{remark}
+
+
+% ============================================================
+% 章节总结
+% ============================================================
+
+% ── 在线 Softmax 算法伪代码 ──
+\begin{templatebox}[Online Softmax 算法伪代码]
+\begin{lstlisting}[language=Python, numbers=none]
+def online_softmax(x):
+    """Single-pass computation of softmax denominator."""
+    m = -float('inf')  # running max
+    d = 0.0            # running denominator
+    for i in range(len(x)):
+        m_new = max(m, x[i])
+        d = d * exp(m - m_new) + exp(x[i] - m_new)
+        m = m_new
+    # Final pass for softmax values
+    return [exp(x[i] - m) / d for i in range(len(x))]
+\end{lstlisting}
+\end{templatebox}
+
+\begin{example}{Online Softmax Trace / 在线 Softmax 运行轨迹}{ch2:ex:online-softmax-trace}
+给定 $x = [3, 1, 4]$，追踪在线 softmax 的执行过程：
+
+\textbf{初始化}：$m_0 = -\infty$, $d_0 = 0$
+
+\textbf{处理 $x_1 = 3$}：
+\begin{itemize}
+  \item $m_1 = \max(-\infty, 3) = 3$
+  \item $d_1 = 0 \cdot e^{-\infty - 3} + e^{3-3} = 0 + 1 = 1$
+\end{itemize}
+
+\textbf{处理 $x_2 = 1$}：
+\begin{itemize}
+  \item $m_2 = \max(3, 1) = 3$（最大值未变）
+  \item $d_2 = 1 \cdot e^{3-3} + e^{1-3} = 1 + e^{-2} \approx 1.1353$
+\end{itemize}
+
+\textbf{处理 $x_3 = 4$}：
+\begin{itemize}
+  \item $m_3 = \max(3, 4) = 4$（最大值更新！）
+  \item $d_3 = 1.1353 \cdot e^{3-4} + e^{4-4} = 1.1353 \cdot e^{-1} + 1 \approx 0.4177 + 1 = 1.4177$
+\end{itemize}
+
+\textbf{最终结果}：$\text{softmax}(x)_i = e^{x_i - 4} / 1.4177$
+\begin{itemize}
+  \item $\text{softmax}(3) = e^{-1}/1.4177 \approx 0.2595$
+  \item $\text{softmax}(1) = e^{-3}/1.4177 \approx 0.0351$
+  \item $\text{softmax}(4) = e^{0}/1.4177 \approx 0.7054$
+\end{itemize}
+\end{example}
+
+% ── 统计检验决策图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=0.8cm and 1.5cm,
+  decision/.style={diamond, draw=defblue, fill=lightblue, text width=2.8cm,
+    align=center, inner sep=2pt, font=\footnotesize, text=textmain,
+    aspect=2},
+  result/.style={draw=thmgreen, fill=lightgreen, rounded corners=4pt,
+    text width=2.6cm, align=center, minimum height=0.8cm,
+    font=\footnotesize\bfseries, text=thmgreen},
+  arrow/.style={-{Stealth[length=3pt]}, thick, color=textmuted},
+  lbl/.style={font=\scriptsize, color=textmuted},
+]
+\node[decision] (q1) {变量类型？};
+\node[decision, below left=1.2cm and 2.5cm of q1] (q2) {目标？};
+\node[decision, below right=1.2cm and 2.5cm of q1] (q3) {目标？};
+
+% Continuous branch
+\node[result, below left=1.0cm and 0.8cm of q2] (r1) {KS 检验};
+\node[result, below=1.0cm of q2] (r2) {$t$ 检验};
+\node[result, below right=1.0cm and 0.8cm of q2] (r3) {ANOVA};
+
+% Categorical branch
+\node[result, below left=1.0cm and 0.5cm of q3] (r4) {卡方检验};
+\node[result, below right=1.0cm and 0.5cm of q3] (r5) {McNemar};
+
+\draw[arrow] (q1) -- (q2) node[midway, above left, lbl] {连续};
+\draw[arrow] (q1) -- (q3) node[midway, above right, lbl] {分类};
+\draw[arrow] (q2) -- (r1) node[midway, left, lbl] {比较分布};
+\draw[arrow] (q2) -- (r2) node[midway, right, lbl, xshift=-2pt] {比较均值(2组)};
+\draw[arrow] (q2) -- (r3) node[midway, right, lbl] {比较均值($>$2组)};
+\draw[arrow] (q3) -- (r4) node[midway, left, lbl] {比较分布};
+\draw[arrow] (q3) -- (r5) node[midway, right, lbl] {比较分类器};
+\end{tikzpicture}
+\caption{统计检验选择决策树。根据变量类型和分析目标选择合适的检验方法。}
+\label{ch2:fig:stat-test-decision-tree}
+\end{figure}
+
+% ── 采样方法对比表格 ──
+\begin{table}[H]
+\centering
+\caption{三种采样方法的对比。Gumbel-Softmax 是唯一同时具备随机性和可微性的方法。}
+\label{ch2:tab:sampling-comparison}
+\begin{tabularx}{\textwidth}{L{3.5cm} C{2cm} C{2.5cm} C{2cm} X}
+\toprule
+\tblhdr{方法} & \tblhdr{随机性} & \tblhdr{近似离散} & \tblhdr{可微分} & \tblhdr{公式} \\
+\midrule
+普通 Softmax & 否 & 否 & 是 & $\operatorname{softmax}(\alpha)$ \\
+\addlinespace[4pt]
+分类采样 & 是 & 是 & 否 & $\text{one\_hot}(\text{sample}(\operatorname{softmax}(\alpha)))$ \\
+\addlinespace[4pt]
+Gumbel-Softmax & 是 & 是（低$\tau$） & 是 & $\operatorname{softmax}((\alpha+G)/\tau)$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{exercise}{Gumbel-Softmax Temperature / Gumbel-Softmax 温度分析}{ch2:exer:gumbel-temperature}
+当 $\tau \to 0$ 时，$\operatorname{softmax}((z+g)/\tau)$ 的输出趋向什么？当 $\tau \to \infty$ 时呢？从直觉和数学两个角度解释。
+\end{exercise}
+
+\begin{solution}
+\textbf{当 $\tau \to 0$ 时}：除以一个趋近于 0 的数会放大 logits 之间的差异。最大的 $z_i + g_i$ 对应的 softmax 输出趋向 1，其余趋向 0。因此输出趋向 one-hot 向量，与 Gumbel-Max（argmax）等价。数学上，$\operatorname{softmax}(x/\tau)_i \to \mathbb{1}[i = \arg\max_j x_j]$ 当 $\tau \to 0$。
+
+\textbf{当 $\tau \to \infty$ 时}：除以一个非常大的数使所有 logits 趋近于 0，$\operatorname{softmax}(\mathbf{0}) = (1/k, \ldots, 1/k)$。因此输出趋向均匀分布，完全失去了原始 logits 的信息。
+\end{solution}
+
+\begin{exercise}{Online Softmax for FlashAttention / FlashAttention 中的在线 Softmax}{ch2:exer:flash-attention}
+在 FlashAttention 中，为什么需要同时维护 $m_k$, $d_k$ 和 $o_k$ 三个运行状态？如果只维护 $m_k$ 和 $d_k$，需要几次遍历来计算注意力输出？
+\end{exercise}
+
+\begin{solution}
+注意力输出 $o = \sum_i p_i v_i = \frac{\sum_i e^{x_i} v_i}{\sum_i e^{x_i}}$。
+
+如果只维护 $m_k$ 和 $d_k$：
+\begin{itemize}
+  \item 第一次遍历：计算 $m_N$ 和 $d_N$（融合后的单次遍历）
+  \item 第二次遍历：计算 $\sum_i e^{x_i - m_N} v_i$（需要知道最终的 $m_N$）
+  \item 最后除以 $d_N$ 得到输出
+\end{itemize}
+总共需要 \textbf{2 次遍历}。
+
+通过同时维护 $o_k = \sum_{i=1}^{k} e^{x_i - m_k} v_i$，可以将分子的计算也融合进来，使用更新规则 $o_{k+1} = o_k \cdot e^{m_k - m_{k+1}} + e^{x_{k+1} - m_{k+1}} v_{k+1}$。这样只需要 \textbf{1 次遍历} 就能得到 $(m_N, d_N, o_N)$，最终输出为 $o_N / d_N$。
+
+在 FlashAttention 的场景下，这一优化至关重要：key-value 对存储在 HBM（高带宽内存）中，每次遍历都意味着一次完整的内存读取。减少遍历次数直接减少了内存带宽的消耗，这是 FlashAttention 性能优势的关键来源。
+\end{solution}
+
+\begin{exercise}{Statistical Test Selection / 统计检验选择}{ch2:exer:stat-test-selection}
+对于以下场景，选择最合适的统计检验方法并说明理由：
+\begin{enumerate}
+  \item 你有两个 LLM 在同一测试集上的正确/错误结果，想知道哪个更好
+  \item 你想知道模型大小（参数量）和 benchmark 分数之间是否存在关系
+  \item 你有三种不同的训练策略，想知道它们产生的模型在准确率上是否有差异
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item \textbf{McNemar 检验}。两个分类器在同一数据集上评估，每个样本有正确/错误的二元结果。McNemar 检验正是为这一场景设计的：它只关注两个模型\textbf{不一致}的样本（一个对另一个错），检验这种不一致是否具有系统性偏向。
+  \item \textbf{Spearman 相关检验}。参数量跨越多个数量级（如 $10^8$ 到 $10^{11}$），关系可能是非线性但单调的（更大的模型通常分数更高）。Spearman 基于秩的方法对这种非线性单调关系更合适，且对异常值更鲁棒。Pearson 会低估这种关系的强度。
+  \item \textbf{ANOVA（F 检验）}。三个组的均值比较是 ANOVA 的标准应用场景（$t$ 检验只适用于两组比较）。
+\end{enumerate}
+\end{solution}
+
+\begin{examtip}[本章总结]
+\begin{enumerate}
+  \item \textbf{信息论三件套}：$\operatorname{CE}(p,q) = \operatorname{KL}(p\|q) + H(p)$。训练语言模型就是最小化交叉熵，等价于最小化 KL 散度。
+  \item \textbf{数值稳定性}：核心技巧是减去 $x_{\max}$。稳定 softmax、log-softmax 和 logsumexp 都依赖这一思想。在线 softmax 将两次遍历融合为一次。
+  \item \textbf{统计检验}：连续变量分布用 KS 检验，分类变量用卡方检验，均值比较用 $t$ 检验/ANOVA，分类器比较用 McNemar 检验。
+  \item \textbf{采样与梯度}：Gumbel-Softmax = 随机 + 近似离散 + 可微分。STE 直接传递梯度，适用于单调递增函数。
+  \item \textbf{形式语言}：正则语言 $\subsetneq$ 上下文无关语言。ReLU RNN 至少能表达所有正则语言。
+\end{enumerate}
+\end{examtip}
+
+\begin{exercise}{Information Theory Decomposition / 信息论分解}{ch2:exer:it-decomposition}
+证明：当目标分布 $p$ 是 one-hot 分布（即 $p(x_c) = 1$ 对某个类别 $c$，其余为 0）时，$H(p) = 0$，因此交叉熵损失等于 KL 散度。
+\end{exercise}
+
+\begin{solution}
+当 $p$ 是 one-hot 分布时，$p(x_c) = 1$ 且 $p(x) = 0$ 对所有 $x \neq x_c$。
+\begin{align*}
+H(p) &= -\sum_{x \in \mathcal{X}} p(x) \log p(x) \\
+&= -p(x_c) \log p(x_c) - \sum_{x \neq x_c} \underbrace{p(x)}_{=0} \log p(x) \\
+&= -1 \cdot \log 1 - 0 \\
+&= 0
+\end{align*}
+因此 $\operatorname{CE}(p, q) = \operatorname{KL}(p \| q) + H(p) = \operatorname{KL}(p \| q) + 0 = \operatorname{KL}(p \| q)$。
+
+具体展开交叉熵：
+\[
+\operatorname{CE}(p, q) = -\sum_{x} p(x) \log q(x) = -\log q(x_c)
+\]
+这正是负对数似然（NLL），也是我们在语言模型训练中最常用的损失函数。
+\end{solution}
+
+\begin{exercise}{Numerical Stability / 数值稳定性练习}{ch2:exer:numerical-stability}
+给定 logits $x = [1000, 1001, 1002]$，直接计算 $\text{softmax}(x)$ 会发生什么问题？使用稳定版本手动计算 $\text{softmax}(x)$。
+\end{exercise}
+
+\begin{solution}
+直接计算时，$e^{1000}$, $e^{1001}$, $e^{1002}$ 远超 float32 的表示范围（$e^{88}$ 已溢出），因此会得到 $[\infty, \infty, \infty]$，softmax 结果为 $\text{NaN}$。
+
+使用稳定版本，$x_{\max} = 1002$：
+\begin{align*}
+\text{softmax}(x)_1 &= \frac{e^{1000-1002}}{e^{1000-1002} + e^{1001-1002} + e^{1002-1002}}
+= \frac{e^{-2}}{e^{-2} + e^{-1} + e^{0}} \\
+&= \frac{0.1353}{0.1353 + 0.3679 + 1.0} = \frac{0.1353}{1.5032} \approx 0.0900 \\
+\text{softmax}(x)_2 &\approx \frac{0.3679}{1.5032} \approx 0.2447 \\
+\text{softmax}(x)_3 &\approx \frac{1.0}{1.5032} \approx 0.6654
+\end{align*}
+\end{solution}

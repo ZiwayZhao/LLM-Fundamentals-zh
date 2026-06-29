@@ -1,0 +1,310 @@
+\documentclass[12pt,a4paper,openany]{book}
+
+% ============================================================
+% LLM Fundamentals Textbook — Editorial Academic Design System
+% ============================================================
+
+% ── 字体 ──
+\usepackage{fontspec}
+\setmainfont{Helvetica Neue}
+\setsansfont{Helvetica Neue}
+\usepackage{xeCJK}
+\setCJKmainfont[BoldFont=PingFang SC Semibold]{PingFang SC}
+\setCJKsansfont{PingFang SC}
+\setCJKmonofont{PingFang SC}
+
+% ── 页面布局 ──
+\usepackage[a4paper, margin=2.2cm, top=2.4cm, bottom=2.6cm, headheight=25pt]{geometry}
+\usepackage{float}
+\usepackage{parskip}
+\setlength{\parindent}{0pt}
+
+% ── 色彩系统 ──
+\usepackage[dvipsnames]{xcolor}
+\definecolor{redprimary}{HTML}{A5192E}
+\definecolor{reddark}{HTML}{7F0037}
+\definecolor{bgmain}{HTML}{F7F5F2}
+\definecolor{bgcard}{HTML}{FFFEFB}
+\definecolor{bgaccent}{HTML}{FFF8F0}
+\definecolor{textmain}{HTML}{1A1A1A}
+\definecolor{textbody}{HTML}{3D3D3D}
+\definecolor{textmuted}{HTML}{8A8A8A}
+\definecolor{accentgold}{HTML}{C49A2A}
+\definecolor{borderwarm}{HTML}{E8E4DE}
+\definecolor{defblue}{HTML}{1A3A5C}
+\definecolor{thmgreen}{HTML}{1A5C2A}
+\definecolor{exorange}{HTML}{B06820}
+\definecolor{vocabpurple}{HTML}{5C2A6E}
+\definecolor{tblhead}{HTML}{1A3A5C}
+\definecolor{lightblue}{HTML}{EDF2F8}
+\definecolor{lightgreen}{HTML}{EEF5EF}
+\definecolor{lightyellow}{HTML}{FFF8F0}
+\definecolor{lightpurple}{HTML}{F5EDF8}
+\pagecolor{bgmain}
+
+% ── 数学 ──
+\usepackage{amsmath,amssymb,amsthm,mathtools,bm}
+
+% ── 表格 ──
+\usepackage{booktabs,tabularx,colortbl,array,multirow,longtable}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\tblhdr}[1]{\cellcolor{tblhead}\textcolor{white}{\textbf{#1}}}
+
+% ── 图形 ──
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{automata,positioning,arrows.meta,calc,shapes.geometric,fit,backgrounds,decorations.pathreplacing,patterns,matrix}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+% ── 代码 ──
+\usepackage{listings}
+\lstset{
+  basicstyle=\small\ttfamily,
+  keywordstyle=\color{defblue}\bfseries,
+  commentstyle=\color{textmuted},
+  stringstyle=\color{thmgreen},
+  backgroundcolor=\color{bgcard},
+  frame=single,
+  rulecolor=\color{borderwarm},
+  breaklines=true,
+  numbers=left,
+  numberstyle=\tiny\color{textmuted},
+  xleftmargin=2em,
+  language=Python
+}
+
+% ── 其他 ──
+\usepackage{caption}
+\usepackage{newunicodechar}
+\newunicodechar{→}{$\rightarrow$}
+\newunicodechar{×}{$\times$}
+\newunicodechar{≈}{$\approx$}
+\newunicodechar{≤}{$\leq$}
+\newunicodechar{≥}{$\geq$}
+
+% ── tcolorbox 语义环境 ──
+\usepackage{tcolorbox}
+\tcbuselibrary{theorems,skins,breakable,listings}
+
+\newtcbtheorem[number within=chapter]{definition}{Definition / 定义}{
+  enhanced,colback=lightblue,colframe=defblue,
+  coltitle=white,colbacktitle=defblue,
+  fonttitle=\bfseries\small,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,
+  breakable,separator sign={.}
+}{def}
+
+\newtcbtheorem[number within=chapter]{theorem}{Theorem / 定理}{
+  enhanced,colback=lightgreen,colframe=thmgreen,
+  coltitle=white,colbacktitle=thmgreen,
+  fonttitle=\bfseries\small,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,
+  breakable,separator sign={.}
+}{thm}
+
+\newtcbtheorem[number within=chapter]{lemma}{Lemma / 引理}{
+  enhanced,colback=lightgreen,colframe=thmgreen!70,
+  coltitle=white,colbacktitle=thmgreen!70,
+  fonttitle=\bfseries\small,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=0.8pt,
+  breakable,separator sign={.}
+}{lem}
+
+\newtcbtheorem[number within=chapter]{example}{Example / 例题}{
+  enhanced,colback=lightyellow,colframe=exorange,
+  coltitle=white,colbacktitle=exorange,
+  fonttitle=\bfseries\small,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,
+  breakable,separator sign={.}
+}{ex}
+
+\newtcbtheorem[number within=chapter]{exercise}{Exercise / 练习}{
+  enhanced,colback=lightyellow,colframe=exorange!70,
+  coltitle=white,colbacktitle=exorange!70,
+  fonttitle=\bfseries\small,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=0.8pt,
+  breakable,separator sign={.}
+}{exer}
+
+\newtcbtheorem[number within=chapter]{vocab}{Vocabulary / 词汇}{
+  enhanced,colback=lightpurple,colframe=vocabpurple,
+  coltitle=white,colbacktitle=vocabpurple,
+  fonttitle=\bfseries\small,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,
+  breakable,separator sign={.}
+}{voc}
+
+\newtcolorbox{solution}{
+  enhanced,colback=bgcard,colframe=borderwarm,
+  coltitle=textmain,colbacktitle=borderwarm,
+  fonttitle=\bfseries\small,title=Solution / 解答,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=0.8pt,breakable
+}
+\newtcolorbox{keypoint}{
+  enhanced,colback=bgaccent,colframe=redprimary,
+  coltitle=white,colbacktitle=redprimary,
+  fonttitle=\bfseries\small,title=核心要点 (Key Point),
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,breakable
+}
+\newtcolorbox{remark}{
+  enhanced,colback=bgmain,colframe=borderwarm,
+  fonttitle=\bfseries\small,title=Remark / 备注,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=0.8pt,breakable
+}
+\newtcolorbox{examtip}[1][要点提示]{%
+  enhanced,colback=bgaccent,colframe=redprimary,
+  coltitle=white,colbacktitle=redprimary,
+  fonttitle=\bfseries\small,title={#1},
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,breakable
+}
+\newtcolorbox{warningbox}[1][易错点]{%
+  enhanced,colback=bgmain,colframe=accentgold,
+  coltitle=textmain,colbacktitle=accentgold,
+  fonttitle=\bfseries\small,title={#1},
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,breakable
+}
+\newtcolorbox{templatebox}[1][实用模板]{%
+  enhanced,colback=bgcard,colframe=thmgreen,
+  coltitle=white,colbacktitle=thmgreen,
+  fonttitle=\bfseries\small,title={#1},
+  left=6pt,right=6pt,top=4pt,bottom=4pt,boxrule=1pt,breakable
+}
+
+% ── 标题样式 ──
+\usepackage{titlesec}
+\titleformat{\part}[display]
+  {\centering\Huge\bfseries\color{redprimary}}
+  {\color{textmuted}\large PART~\thepart}{12pt}
+  {}[{\color{redprimary}\titlerule[2pt]}]
+\titleformat{\chapter}[display]
+  {\Large\bfseries\color{redprimary}}
+  {\color{textmuted}\large Chapter~\thechapter}{8pt}
+  {\LARGE}[{\color{redprimary}\titlerule[1.5pt]}]
+\titlespacing*{\chapter}{0pt}{-20pt}{20pt}
+\titleformat{\section}{\large\bfseries\color{defblue}}{}{0em}{}[{\color{defblue}\titlerule[0.8pt]}]
+\titleformat{\subsection}{\normalsize\bfseries\color{thmgreen}}{}{0em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{textmain}}{}{0em}{}
+
+% ── 列表 ──
+\usepackage{enumitem}
+\setlist{leftmargin=1.5em,itemsep=2pt}
+
+% ── 页眉页脚 ──
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[LE]{\small\color{textmuted}\leftmark}
+\fancyhead[RO]{\small\color{textmuted}\rightmark}
+\fancyfoot[C]{\small\color{textmuted}\thepage}
+\renewcommand{\headrulewidth}{0.5pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{borderwarm}\leaders\hrule height \headrulewidth\hfill}}
+
+% ── 超链接 ──
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=redprimary,urlcolor=defblue,citecolor=defblue}
+
+% ── 自定义命令 ──
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\renewcommand{\Pr}{\operatorname{Pr}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\cn}[1]{#1}
+\newcommand{\vocabterm}[2]{\textbf{#1}（\cn{#2}）}
+\newcommand{\kw}[1]{\textbf{\color{redprimary}#1}}
+\newcommand{\stmark}{{\color{accentgold}$\bigstar$}}
+\newcommand{\sti}{\stmark}
+\newcommand{\stii}{\stmark\stmark}
+\newcommand{\stiii}{\stmark\stmark\stmark}
+\newcommand{\qmark}[1]{\hfill{\scriptsize\color{textmuted}#1}}
+
+% ============================================================
+\begin{document}
+
+% ── 标题页 ──
+\begin{titlepage}
+\begin{center}
+\vspace*{3cm}
+{\color{redprimary}\rule{\textwidth}{2pt}}
+\vspace{1cm}
+
+{\Huge\bfseries\color{redprimary} LLM 基础}\\[0.8em]
+{\LARGE\color{textmain} 大语言模型完全指南}\\[0.5em]
+{\Large\color{defblue} A Complete Guide to Large Language Models}
+
+\vspace{1.5cm}
+{\color{redprimary}\rule{0.6\textwidth}{1pt}}
+\vspace{1cm}
+
+{\large\color{textbody}
+基于 Alisa's Book of LLMs \& Stanford CS336\\[0.3em]
+讲解用中文 \quad 重要知识、词汇中英文对照
+}
+
+\vspace{1.5cm}
+
+{\Large\color{textmain}\textbf{Ziway}}
+
+\vspace{0.8cm}
+
+{\normalsize\color{textmuted}
+Version 1.0 \quad | \quad 2025
+}
+
+\vspace{0.5cm}
+
+{\small\color{textbody}
+想进 LLM 学习交流群的可以和我联系\\[0.2em]
+微信：\texttt{zzw041223}
+}
+
+\vspace{1cm}
+{\color{redprimary}\rule{\textwidth}{2pt}}
+\end{center}
+\end{titlepage}
+
+% ── 目录 ──
+\tableofcontents
+
+% ============================================================
+\part{基础知识 / Foundations}
+% ============================================================
+
+\input{chapters/ch1}   % 神经网络基础
+\input{chapters/ch2}   % 数学工具
+\input{chapters/ch3}   % 分词与词嵌入
+
+% ============================================================
+\part{核心架构 / Core Architecture}
+% ============================================================
+
+\input{chapters/ch4}   % 现代 Transformer
+\input{chapters/ch5}   % MoE 混合专家模型
+\input{chapters/ch6}   % 推理优化
+
+% ============================================================
+\part{训练与规模化 / Training \& Scaling}
+% ============================================================
+
+\input{chapters/ch7}   % 缩放法则
+\input{chapters/ch8}   % GPU 与硬件
+\input{chapters/ch9}   % 其他架构
+\input{chapters/ch10}  % 训练数据
+
+% ============================================================
+\part{对齐与前沿 / Alignment \& Frontiers}
+% ============================================================
+
+\input{chapters/ch11}  % 后训练对齐
+\input{chapters/ch12}  % 并行训练
+\input{chapters/ch13}  % 评估
+\input{chapters/ch14}  % 多模态
+
+% ── 词汇表附录 ──
+\input{chapters/appendix_glossary}
+
+\end{document}

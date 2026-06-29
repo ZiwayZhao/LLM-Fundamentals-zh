@@ -1,0 +1,1143 @@
+% ============================================================
+% Chapter 7 — Scaling Laws / 缩放法则
+% Sources: Notion "Alisa's book of LLMs" §Scaling laws
+%          + CS336 ch09 (scaling-laws-basics) + ch11 (scaling-laws-details)
+% ============================================================
+
+\chapter{Scaling Laws / \cn{缩放法则}}
+\label{ch7:main}
+
+\begin{examtip}[本章知识要点]
+缩放法则（Scaling Laws）揭示了语言模型性能（loss）与模型大小、数据量、计算量之间的定量关系。
+本章覆盖以下核心主题：
+\begin{itemize}
+  \item \textbf{幂律关系}：Loss 与参数量 $N$、训练数据量 $D$、计算预算 $C$ 的幂律下降规律
+  \item \textbf{Kaplan et al.\ 2020}：三轴幂律的原始发现及其局限性
+  \item \textbf{Chinchilla 法则}：最优 token/参数比 $D^* \approx 20 N^*$ 的推导与验证
+  \item \textbf{计算最优训练}：给定算力预算如何分配参数与数据
+  \item \textbf{过训练策略}：推理成本如何改变最优训练配置
+  \item \textbf{实际应用}：如何用小规模实验预测大模型性能
+\end{itemize}
+\end{examtip}
+
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch7:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+Scaling Law & 缩放法则 & 描述性能随规模变化的定量关系 \\
+Power Law & 幂律 & $y = c \cdot x^{-\alpha}$ 形式的函数关系 \\
+Compute-Optimal & 计算最优 & 给定算力预算下的最优配置 \\
+IsoFLOP & 等算力 & 固定计算量变化其他参数的实验设计 \\
+Overtraining & 过训练 & 使用远超 Chinchilla 比例的训练数据 \\
+Irreducible Loss & 不可约损失 & 数据本身的熵，无论模型多大都无法消除 \\
+Tuning-adjusted Loss & 调参后损失 & 在每个配置点取最优超参下的损失 \\
+Critical Batch Size & 临界批大小 & 增大 batch 不再显著提速的临界点 \\
+WSD Schedule & WSD 调度 & Warmup-Stable-Decay 三段式学习率调度 \\
+$\mu$P & 最大更新参数化 & 使最优超参与模型宽度无关的参数化方案 \\
+$\mu$Transfer & $\mu$迁移 & 从小模型迁移超参到大模型的技术 \\
+Cool-down & 冷却阶段 & 训练末期降学习率并切换高质量数据 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{Power Laws: The Foundation / \cn{幂律：基本关系}}
+\label{ch7:sec:power-law}
+% ============================================================
+
+在深入具体的缩放法则之前，我们需要理解\vocabterm{Power Law}{幂律}这一基础数学关系。
+
+\begin{definition}{Power Law / \cn{幂律}}{ch7:def:power-law}
+若两个量 $x$ 和 $y$ 之间满足：
+\[
+y = c \cdot x^{-\alpha}, \quad c > 0,\; \alpha > 0,
+\]
+则称 $y$ 关于 $x$ 服从\vocabterm{Power Law}{幂律}。取对数得：
+\[
+\log y = \log c - \alpha \log x.
+\]
+在\textbf{双对数坐标}（log-log plot）下，幂律表现为一条\textbf{斜率为 $-\alpha$ 的直线}。
+\end{definition}
+
+幂律为什么如此重要？因为大量实验表明，LLM 的训练损失对模型规模、数据量、计算量都服从幂律下降。这意味着我们可以\textbf{用小规模实验拟合出幂律参数，然后外推预测大规模训练的结果}。
+
+\subsection{Log-Log Plot and Its Interpretation / \cn{双对数坐标图}}
+
+在双对数坐标下，幂律关系 $L = c \cdot N^{-\alpha}$ 变成直线 $\log L = \log c - \alpha \log N$。
+
+% ── TikZ 图 1: 幂律的 log-log 直线 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  % Axes
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (8, 0)
+    node[right] {$\log N$ (\text{参数量对数})};
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (0, 5.5)
+    node[above] {$\log L$ (\text{损失对数})};
+
+  % Grid lines
+  \foreach \x in {1,...,7} {
+    \draw[gray!20] (\x, 0) -- (\x, 5);
+  }
+  \foreach \y in {1,...,5} {
+    \draw[gray!20] (0, \y) -- (7.5, \y);
+  }
+
+  % Power law line
+  \draw[very thick, defblue] (0.5, 4.8) -- (7, 1.2);
+
+  % Slope annotation
+  \draw[dashed, redprimary, thick] (2, 3.85) -- (5, 3.85) -- (5, 2.55);
+  \node[redprimary, right] at (5.1, 3.2) {$\Delta \log L$};
+  \node[redprimary, above] at (3.5, 3.95) {$\Delta \log N$};
+  \node[redprimary] at (5.8, 2.4) {\text{斜率} $= -\alpha$};
+
+  % Formula
+  \node[draw, rounded corners=3pt, fill=bgcard, text=textmain]
+    at (3.5, 1.2) {$L \propto N^{-\alpha}$: \text{每翻倍 }$N$\text{, }$L$\text{ 降 }$2^{-\alpha}$};
+
+  % Data points to illustrate
+  \foreach \x/\y in {1/4.5, 1.8/4.1, 2.8/3.6, 3.5/3.2, 4.5/2.8, 5.5/2.3, 6.5/1.6} {
+    \fill[redprimary] (\x, \y) circle (2.5pt);
+  }
+\end{tikzpicture}
+\end{center}
+
+\begin{keypoint}
+\textbf{幂律的关键含义}：
+\begin{itemize}
+  \item \textbf{斜率 $\alpha$} 决定了边际递减的速度——$\alpha$ 越大，每翻倍规模 loss 降得越多；
+  \item \textbf{没有饱和}：理论上 log-log 直线一直延伸，模型越大 loss 越低；
+  \item \textbf{边际递减}：虽然没有饱和，但获得同样的 loss 下降需要指数级更多的资源。
+\end{itemize}
+\end{keypoint}
+
+\begin{example}{Interpreting the Power Law Exponent / \cn{解读幂律指数}}{ch7:ex:exponent}
+假设 $L(N) = c \cdot N^{-0.076}$（这是 Kaplan 等人发现的指数）。
+
+\textbf{问题}：模型参数量从 $N$ 翻倍到 $2N$，loss 降低了多少？
+\end{example}
+
+\begin{solution}
+\[
+\frac{L(2N)}{L(N)} = \frac{c \cdot (2N)^{-0.076}}{c \cdot N^{-0.076}}
+= 2^{-0.076} \approx 0.949.
+\]
+即 loss 只降低了约 $5.1\%$。这说明 $\alpha = 0.076$ 是一个\textbf{很小}的指数——模型翻倍带来的 loss 下降相当有限，体现了强烈的边际递减效应。
+
+如果要让 loss 减半，需要 $2^{-0.076 k} = 0.5$，解得 $k = \log_2 0.5 / (-0.076) \approx 9.1$。
+也就是说，需要参数量翻倍约 9 次，即增长到 $2^{9.1} \approx 550$ 倍才能让 loss 减半。
+\end{solution}
+
+
+% ============================================================
+\section{Kaplan et al.\ 2020: Three-Axis Power Laws / \cn{三轴幂律}}
+\label{ch7:sec:kaplan}
+% ============================================================
+
+2020 年，OpenAI 的 Kaplan 等人发表了开创性论文，系统地研究了 LLM 性能与三个核心变量的关系。
+
+\begin{theorem}{Kaplan Scaling Laws / \cn{Kaplan 缩放法则}}{ch7:thm:kaplan}
+LLM 的交叉熵损失 $L$ 分别对参数量 $N$、训练数据量 $D$（token 数）、计算量 $C$（FLOPs）呈幂律下降：
+\begin{align}
+  L(N) &\approx \left(\frac{N_c}{N}\right)^{\alpha_N}, \quad \alpha_N \approx 0.076,
+    \label{ch7:eq:kaplan-N} \\
+  L(D) &\approx \left(\frac{D_c}{D}\right)^{\alpha_D}, \quad \alpha_D \approx 0.095,
+    \label{ch7:eq:kaplan-D} \\
+  L(C) &\approx \left(\frac{C_c}{C}\right)^{\alpha_C}, \quad \alpha_C \approx 0.050,
+    \label{ch7:eq:kaplan-C}
+\end{align}
+其中 $N_c$、$D_c$、$C_c$ 是拟合常数。
+\end{theorem}
+
+\subsection{Key Observations / \cn{关键观察}}
+
+Kaplan 的三轴幂律揭示了几个重要规律：
+
+\begin{enumerate}
+  \item \textbf{三个指数的大小关系}：$\alpha_D \approx 0.095 > \alpha_N \approx 0.076 > \alpha_C \approx 0.050$。
+  这意味着\textbf{每多看一个 token 对 loss 的边际效益比多加一个参数更大}。
+
+  \item \textbf{$N$ 和 $D$ 之间通过 FLOPs 耦合}：总训练 FLOPs 近似为 $C \approx 6ND$
+  （前向 $\approx 2ND$ + 反向 $\approx 4ND$），因此 $N$ 和 $D$ 不是完全独立的。
+
+  \item \textbf{没有明显的饱和点}：在 Kaplan 实验的范围内（最大到约 $10^{10}$ 参数），loss 始终沿幂律下降。
+\end{enumerate}
+
+\begin{warningbox}[$\alpha$ 大 vs 算力分配]
+注意 $\alpha_D > \alpha_N$，说明\textbf{数据的 per-sample 效率更高}。
+但 Kaplan 为什么建议``把更多算力分给 $N$''？
+
+原因在于增加 $N$ 和增加 $D$ 的 \textbf{FLOPs 成本不同}。总 FLOPs $C = 6ND$：
+\begin{itemize}
+  \item 多加 1 个参数 $\to$ 每个 token 都要多算，成本 $\propto D$；
+  \item 多看 1 个 token $\to$ 所有参数都要算一遍，成本 $\propto N$。
+\end{itemize}
+当 $N$ 远小于 $D$ 时，增加 $N$ 的``单位 FLOP 代价''较低。因此即使 $\alpha_D > \alpha_N$，
+compute-optimal 策略仍然可能优先堆 $N$。
+\end{warningbox}
+
+\subsection{Kaplan's Allocation Rule and Its Flaw / \cn{Kaplan 的分配规则及其缺陷}}
+
+Kaplan 基于实验数据得出的分配建议：
+
+\begin{keypoint}
+给定固定算力 $C$，Kaplan 建议：
+\[
+N^* \propto C^{0.73}, \qquad D^* \propto C^{0.27}.
+\]
+即\textbf{把大部分算力增量用于增大模型}，只留少量给数据。
+\end{keypoint}
+
+这个结论后来被 Chinchilla 推翻——Kaplan 的实验没有把数据规模拉到足够大，
+导致\textbf{严重低估了数据的作用}。
+按 Kaplan 的建议训练的 GPT-3（175B 参数，300B tokens，$D/N = 1.7$）
+实际上是严重\textbf{欠训练}（undertrained）的。
+
+
+% ============================================================
+\section{Chinchilla Law: Compute-Optimal Training / \cn{Chinchilla 法则：计算最优训练}}
+\label{ch7:sec:chinchilla}
+% ============================================================
+
+2022 年，DeepMind 的 Hoffmann 等人通过更严谨的实验设计推翻了 Kaplan 的分配比例，
+提出了影响深远的 Chinchilla 法则。
+
+\subsection{IsoFLOP Experiment / \cn{IsoFLOP 实验设计}}
+
+Chinchilla 论文设计了一种称为 \vocabterm{IsoFLOP}{等算力}的实验方案：
+
+\begin{definition}{IsoFLOP Experiment Design / \cn{等算力实验设计}}{ch7:def:isoflop}
+\begin{enumerate}
+  \item \textbf{固定 FLOPs 预算 $C$}，例如 $C = 10^{21}$ FLOPs；
+  \item 在约束 $C = 6ND$ 下，\textbf{变化 $N$}，使 $D = C/(6N)$ 跟着变；
+  \item 训一系列不同 $N$ 的模型，画 ``$\log N$ vs loss'' 曲线，取\textbf{最低点} $(N^*, D^*)$；
+  \item 对多个不同的 $C$ 重复上述过程，拟合 $N^*(C)$ 和 $D^*(C)$ 的关系。
+\end{enumerate}
+\end{definition}
+
+% ── TikZ 图 2: IsoFLOP 曲线族 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  % Axes
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (9, 0)
+    node[right] {$\log N$ (\text{参数量})};
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (0, 6)
+    node[above] {\text{Loss}};
+
+  % IsoFLOP curve C1 (smallest budget, green)
+  \draw[thick, thmgreen] plot [smooth, tension=0.6]
+    coordinates {(0.8, 5.2) (1.5, 3.8) (2.2, 3.2) (2.8, 3.0) (3.5, 3.5) (4.2, 4.5)};
+  \fill[thmgreen] (2.8, 3.0) circle (3pt);
+  \node[thmgreen, right] at (4.3, 4.5) {\small $C_1$};
+
+  % IsoFLOP curve C2 (blue)
+  \draw[thick, defblue] plot [smooth, tension=0.6]
+    coordinates {(1.8, 4.8) (2.8, 3.5) (3.8, 2.6) (4.5, 2.4) (5.2, 2.8) (6.0, 3.8)};
+  \fill[defblue] (4.5, 2.4) circle (3pt);
+  \node[defblue, right] at (6.1, 3.8) {\small $C_2$};
+
+  % IsoFLOP curve C3 (orange)
+  \draw[thick, exorange] plot [smooth, tension=0.6]
+    coordinates {(3.0, 4.5) (4.0, 3.0) (5.0, 2.1) (5.8, 1.9) (6.5, 2.2) (7.3, 3.0)};
+  \fill[exorange] (5.8, 1.9) circle (3pt);
+  \node[exorange, right] at (7.4, 3.0) {\small $C_3$};
+
+  % IsoFLOP curve C4 (red, largest budget)
+  \draw[thick, redprimary] plot [smooth, tension=0.6]
+    coordinates {(4.2, 4.2) (5.2, 2.7) (6.2, 1.6) (7.0, 1.4) (7.5, 1.7) (8.2, 2.5)};
+  \fill[redprimary] (7.0, 1.4) circle (3pt);
+  \node[redprimary, right] at (8.0, 2.0) {\small $C_4$};
+
+  % Compute-optimal frontier (dashed line through minima)
+  \draw[dashed, thick, accentgold]
+    (2.8, 3.0) -- (4.5, 2.4) -- (5.8, 1.9) -- (7.0, 1.4);
+  \node[accentgold, below] at (5.2, 1.3) {\textbf{\text{Compute-optimal frontier}}};
+
+  % Labels for C ordering
+  \node[draw, rounded corners=3pt, fill=bgcard, text=textmuted, font=\footnotesize]
+    at (1.5, 5.5) {$C_1 < C_2 < C_3 < C_4$};
+\end{tikzpicture}
+\end{center}
+
+每条曲线对应一个固定的 $C$，曲线的最低点就是该算力预算下的\textbf{计算最优配置} $(N^*, D^*)$。
+连接所有最低点，得到\vocabterm{Compute-optimal Frontier}{计算最优前沿}。
+
+\subsection{Chinchilla's Conclusion / \cn{Chinchilla 的核心结论}}
+
+\begin{theorem}{Chinchilla Compute-Optimal Law / \cn{Chinchilla 计算最优法则}}{ch7:thm:chinchilla}
+给定 FLOPs 预算 $C$，结合 $C = 6ND$ 和经验结果 $D^* \approx 20 N^*$：
+\[
+C = 6 N^* \cdot 20 N^* = 120\,(N^*)^2
+\quad\Longrightarrow\quad
+\boxed{N^* = \sqrt{\frac{C}{120}}}, \qquad D^* = 20\,N^*.
+\]
+\textbf{每个参数配 20 个训练 token}。
+\end{theorem}
+
+与 Kaplan 的分配比例对比：
+
+\begin{center}
+\begin{tabular}{l c c}
+\toprule
+\tblhdr{\text{分配规则}} & \tblhdr{$N^*(C)$} & \tblhdr{$D^*(C)$} \\
+\midrule
+Kaplan 2020 & $N \propto C^{0.73}$ & $D \propto C^{0.27}$ \\
+\textbf{Chinchilla 2022} & $N \propto C^{0.50}$ & $D \propto C^{0.50}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keypoint}
+Chinchilla 的关键发现：\textbf{参数量和数据量应该等比例缩放}（$N \propto C^{0.5}$，$D \propto C^{0.5}$），
+而不是 Kaplan 所建议的把大部分增量给参数。Kaplan 严重低估了数据的作用。
+\end{keypoint}
+
+\subsection{Historical Validation / \cn{历史验证}}
+
+Chinchilla 法则发表后，对比历史模型的 $D/N$ 比率：
+
+\begin{center}
+\begin{tabular}{l r r r l}
+\toprule
+\tblhdr{\text{模型}} & \tblhdr{$N$} & \tblhdr{$D$} & \tblhdr{$D/N$} & \tblhdr{\text{状态}} \\
+\midrule
+GPT-3 & 175B & 300B & 1.7 & \text{严重欠训练} \\
+Chinchilla & 70B & 1.4T & 20 & \text{计算最优} \\
+LLaMA 2 70B & 70B & 2T & 28 & \text{略过训练} \\
+LLaMA 3 8B & 8B & 15T & 1875 & \text{大幅过训练} \\
+DeepSeek-V3 & 671B & 14.8T & 22 & \text{接近最优} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{example}{Computing the Optimal Configuration / \cn{计算最优配置}}{ch7:ex:optimal-config}
+给定 $C = 10^{22}$ FLOPs 的预算，求 compute-optimal 的 $N^*$ 和 $D^*$。
+\end{example}
+
+\begin{solution}
+由 Chinchilla 公式 $N^* = \sqrt{C/120}$：
+\[
+N^* = \sqrt{\frac{10^{22}}{120}} = \sqrt{8.33 \times 10^{19}} \approx 9.1 \times 10^{9} \approx 9.1\text{B \text{参数}}.
+\]
+相应的数据量：
+\[
+D^* = 20 \times N^* = 20 \times 9.1\text{B} \approx 182\text{B tokens}.
+\]
+验算：$C = 6 \times 9.1\text{B} \times 182\text{B} = 6 \times 1.66 \times 10^{21} \approx 10^{22}$ FLOPs \checkmark
+\end{solution}
+
+
+% ============================================================
+\section{Fitting Loss to Compute / \cn{拟合损失与计算量的关系}}
+\label{ch7:sec:fitting}
+% ============================================================
+
+在实际缩放法则研究中，一个更精确的损失模型需要引入\vocabterm{Irreducible Loss}{不可约损失}。
+
+\begin{definition}{Loss as a Function of Compute / \cn{损失-计算量函数}}{ch7:def:loss-compute}
+损失对计算量的完整模型为：
+\[
+\mathcal{L}(C) = \mathcal{L}_\infty + \beta \cdot C^{-\alpha},
+\]
+其中 $\mathcal{L}_\infty$ 是\vocabterm{Irreducible Loss}{不可约损失}——数据本身的熵，
+无论模型多大都无法消除。取对数变换后：
+\[
+\log(\mathcal{L}(C) - \mathcal{L}_\infty) = \log \beta - \alpha \log C.
+\]
+\end{definition}
+
+引入 $\mathcal{L}_\infty$ 是必要的：如果不加这一项，当 $C \to \infty$ 时 $\mathcal{L} \to 0$，
+这在物理上不合理——自然语言本身有随机性（同一个上下文可以接多种合理的下一个词），
+其熵不可能为零。
+
+\subsection{Fitting via Least Squares / \cn{最小二乘拟合}}
+
+如何实际拟合缩放法则？核心方法是\textbf{最小二乘法}：
+
+\begin{enumerate}
+  \item \textbf{线性最小二乘}：对于 $y = X\beta$ 形式，有闭合解 $\beta = (X^\top X)^{-1} X^\top y$。
+  在对数空间中，幂律变成线性关系，可直接使用。
+
+  \item \textbf{非线性最小二乘}：当有 $\mathcal{L}_\infty$ 参数时，
+  需要用迭代方法（如 Levenberg--Marquardt）最小化残差平方和：
+  \[
+  S = \sum_i \bigl(y_i - f(x_i; \theta)\bigr)^2.
+  \]
+\end{enumerate}
+
+\begin{remark}
+对于学习率的缩放，也存在类似的幂律关系。经验发现：
+\[
+\text{LR}(C) = \beta \cdot C^{-\alpha}
+\quad\Longrightarrow\quad
+\log \text{LR}(C) = \log \beta - \alpha \log C.
+\]
+也就是说，\textbf{最优学习率也随计算预算呈幂律下降}。
+这对实际训练有重要指导意义——大模型需要更小的学习率。
+\end{remark}
+
+
+% ============================================================
+\section{Overtraining: Inference-Optimal vs.\ Train-Optimal / \cn{过训练：推理最优与训练最优}}
+\label{ch7:sec:overtraining}
+% ============================================================
+
+Chinchilla 法则 ($D^* \approx 20N^*$) 是\textbf{只考虑训练成本}的最优解。
+但在实际部署中，模型训练一次之后会被\textbf{推理无数次}（每个用户请求都要用到模型）。
+
+\subsection{The Inference Cost Argument / \cn{推理成本论证}}
+
+\begin{definition}{Overtraining / \cn{过训练}}{ch7:def:overtraining}
+\vocabterm{Overtraining}{过训练}是指使用远超 Chinchilla 最优比例的数据量来训练模型
+（$D \gg 20N$），目的是用\textbf{更小的模型}（更便宜的推理成本）达到接近大模型的性能。
+\end{definition}
+
+过训练的经济学逻辑：
+
+\begin{itemize}
+  \item \textbf{推理成本} $\propto N$——模型越小，每次推理越便宜；
+  \item \textbf{训练成本} $= C = 6ND$——是一次性的；
+  \item \textbf{推理总成本} $\propto N \times$ (\text{用户请求总数})——随部署时间积累。
+\end{itemize}
+
+当推理总成本远大于训练成本时，\textbf{最优策略偏向更小的 $N$ + 更多的 $D$}——
+用更长的训练时间换取更低的推理开销。
+
+% ── TikZ 图 3: 训练最优 vs 推理最优 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  % Axes
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (10, 0)
+    node[right] {$D/N$ \text{比率}};
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (0, 6)
+    node[above] {\text{总成本}};
+
+  % Training cost (increasing linearly)
+  \draw[thick, thmgreen] plot [smooth]
+    coordinates {(0.5, 1.0) (2, 1.8) (4, 2.8) (6, 3.8) (8, 4.8)};
+  \node[thmgreen, above] at (7.5, 4.8) {\small \text{训练成本}};
+
+  % Inference cost (decreasing then flat)
+  \draw[thick, defblue] plot [smooth]
+    coordinates {(0.5, 5.2) (2, 3.5) (4, 2.5) (6, 2.0) (8, 1.8)};
+  \node[defblue, below] at (7, 1.5) {\small \text{推理成本}};
+
+  % Total cost (U-shape)
+  \draw[very thick, redprimary] plot [smooth]
+    coordinates {(0.5, 5.5) (1.5, 4.2) (2.5, 3.5) (3.5, 3.2) (4.5, 3.3) (5.5, 3.5) (6.5, 3.9) (7.5, 4.5) (8.5, 5.2)};
+  \node[redprimary, above right] at (8, 5.0) {\small \text{总成本}};
+
+  % Chinchilla point
+  \draw[dashed, accentgold, thick] (1.3, 0) -- (1.3, 5.5);
+  \node[accentgold, below, font=\footnotesize] at (1.3, -0.3) {$D/N=20$};
+  \node[accentgold, above, font=\footnotesize] at (1.3, 5.5) {\text{Chinchilla}};
+
+  % Inference-optimal point
+  \fill[redprimary] (3.5, 3.2) circle (3pt);
+  \draw[-{Stealth[length=4pt]}, redprimary] (4.8, 2.2) -- (3.7, 3.1);
+  \node[redprimary, right, font=\footnotesize] at (4.8, 2.0) {\text{推理最优点}};
+\end{tikzpicture}
+\end{center}
+
+\begin{keypoint}
+\textbf{两种最优策略的选择}：
+\begin{itemize}
+  \item \textbf{训练 + 少量推理}（如研究论文验证）：用 Chinchilla 最优 $D \approx 20N$。
+  \item \textbf{训练 + 大量推理}（如 ChatGPT、边缘设备部署）：\textbf{过训练}，使 $D/N$ 达到 $100 \sim 2000$。
+\end{itemize}
+\end{keypoint}
+
+\begin{example}{Overtraining in Practice: LLaMA 3 / \cn{实际过训练案例}}{ch7:ex:overtraining}
+Meta 的 LLaMA 3 8B 使用了 15T tokens 训练，$D/N = 15\text{T}/8\text{B} = 1875$。
+相比 Chinchilla 最优比例（$D/N = 20$），过训练了约 $94$ 倍。
+
+\textbf{为什么这样做？}
+\begin{itemize}
+  \item LLaMA 3 8B 面向广泛部署——每天数百万次推理；
+  \item 推理成本 $\propto N$：8B 模型比 70B 模型推理便宜约 $9$ 倍；
+  \item 训练多用 $94\times$ 的数据（一次性成本），换来每次推理节省 $9\times$ 的开销。
+\end{itemize}
+\end{example}
+
+
+% ============================================================
+\section{Practical Scaling: From Small to Large / \cn{实践：从小模型预测大模型}}
+\label{ch7:sec:practical}
+% ============================================================
+
+缩放法则最重要的实际价值是：\textbf{用小规模实验预测大规模训练的结果}，
+从而在投入巨额算力之前做出合理的决策。
+
+\subsection{Tuning-adjusted Loss / \cn{调参后损失}}
+
+直接在不同 $(N, D)$ 配置上测得的 loss 并不能直接用于拟合缩放法则，
+因为每个配置的\textbf{最优超参数}（学习率、batch size 等）不同。
+
+\begin{definition}{Tuning-adjusted Loss / \cn{调参后损失}}{ch7:def:tuning-adjusted}
+在每个 $(N, D)$ 格点上，先扫描超参数空间 $\mathcal{H} = \{\eta, \beta_1, \beta_2, \text{wd}, \dots\}$，
+取使 loss 最低的那组超参下的 loss：
+\[
+L^*(N, D) = \min_{\bm{h} \in \mathcal{H}} L(N, D, \bm{h}).
+\]
+再用 $L^*(N, D)$ 拟合幂律。
+\end{definition}
+
+\begin{warningbox}[\text{朴素拟合的陷阱}]
+如果不做超参扫描，直接用某组固定超参在所有 $(N, D)$ 上训练并拟合：
+\begin{itemize}
+  \item 小模型用了对大模型合适的学习率 $\to$ loss 偏高（过大的 lr）；
+  \item 大模型用了对小模型合适的学习率 $\to$ loss 偏高（过小的 lr）；
+  \item 拟合出的幂律指数 $\alpha$ 会\textbf{被系统性地高估或低估}。
+\end{itemize}
+\end{warningbox}
+
+\subsection{The Scaling Law Fitting Pipeline / \cn{缩放法则拟合流程}}
+
+% ── TikZ 图 4: 拟合流程图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=5pt, fill=bgcard,
+              text width=3.8cm, align=center, minimum height=1.4cm,
+              thick, text=textmain},
+  arr/.style={-{Stealth[length=5pt]}, thick, defblue}
+]
+  % Step 1
+  \node[box] (s1) at (0, 0) {\textbf{Step 1}\\\text{选择格点}\\$N \in \{10\text{M}, \ldots, 1\text{B}\}$\\$D$: 每个 $N$ 配 3--5 个};
+
+  % Step 2
+  \node[box] (s2) at (5, 0) {\textbf{Step 2}\\\text{超参扫描}\\每个 $(N,D)$ 扫\\10--30 组 lr 等};
+
+  % Step 3
+  \node[box] (s3) at (10, 0) {\textbf{Step 3}\\\text{记录最优 loss}\\$L^*(N,D) = \min_h L$};
+
+  % Step 4
+  \node[box] (s4) at (2.5, -3) {\textbf{Step 4}\\\text{Log-log 拟合}\\$\log L = a - \alpha \log N$\\+ Bootstrap 置信区间};
+
+  % Step 5
+  \node[box] (s5) at (7.5, -3) {\textbf{Step 5}\\\text{外推预测}\\用拟合的 $\alpha$ 预测\\10B/100B 的 loss};
+
+  % Arrows
+  \draw[arr] (s1) -- (s2);
+  \draw[arr] (s2) -- (s3);
+  \draw[arr] (s3) -- (s4);
+  \draw[arr] (s4) -- (s5);
+
+  % Validation feedback
+  \draw[arr, dashed, redprimary] (s5.south) -- ++(0, -0.8) -| (s1.south)
+    node[midway, below, font=\footnotesize, text=redprimary]
+    {\text{偏差 >1\%? 重新审视模型族}};
+\end{tikzpicture}
+\end{center}
+
+完整的流程包含五步：
+
+\begin{enumerate}
+  \item \textbf{选格点}：$N \in \{10\text{M}, 30\text{M}, 100\text{M}, 300\text{M}, 1\text{B}\}$，
+  每个 $N$ 配 3--5 个 $D$；
+
+  \item \textbf{本地超参扫描}：每个 $(N, D)$ 点扫 10--30 组超参（学习率是最重要的），
+  取最低 loss。这一步是最耗算力的，但由于用小模型，代价尚可承受；
+
+  \item \textbf{记录最优 loss}：得到 tuning-adjusted loss $L^*(N, D)$；
+
+  \item \textbf{Log-log 拟合}：在 $\log$-$\log$ 空间做线性回归 $\log L = a - \alpha \log N$。
+  用 Bootstrap（重抽数据拟合 100 次）给出 $\alpha$ 的置信区间；
+
+  \item \textbf{外推预测}：用拟合的 $\alpha$ 预测 10B / 100B 模型的 loss。
+  若真实训完后发现偏差大于 1\%，重新审视模型族是否改变。
+\end{enumerate}
+
+\begin{warningbox}[\text{外推的置信区间}]
+如果 $\alpha_N$ 的置信区间是 $[0.05, 0.11]$，则：
+\begin{itemize}
+  \item \textbf{10 倍外推}的误差 $\sim 10^{0.03} \approx 7\%$——尚可接受；
+  \item \textbf{1000 倍外推}的误差 $\sim 10^{0.09} \approx 23\%$——\textbf{不可接受}。
+\end{itemize}
+需要更多数据点或更大的模型来缩小置信区间。
+\end{warningbox}
+
+
+% ============================================================
+\section{$\mu$P: Width-Invariant Hyperparameters / \cn{$\mu$P：宽度不变超参数}}
+\label{ch7:sec:mup}
+% ============================================================
+
+在缩放法则的拟合流程中，\textbf{超参扫描}是最大的算力开销。
+$\mu$P（Maximal Update Parameterization）从根本上解决了这个问题。
+
+\subsection{The Problem: Hyperparameters Drift with Scale / \cn{问题：超参随规模漂移}}
+
+\textbf{常见问题}：在 125M 模型上调好的学习率 $\eta^* = 3 \times 10^{-4}$，
+搬到 1B 模型上训练直接\textbf{发散}。
+
+\textbf{根本原因}：标准参数化（SP）下，随宽度 $n$ 增大，
+\textbf{激活、梯度、更新的尺度会漂移}——同一个 $\eta$ 在小模型上合适，在大模型上``太猛''。
+
+在标准参数化下，最优学习率的经验规律为：
+\[
+\eta^*(\text{d}_{\text{model}}) \approx \frac{\text{const}}{\sqrt{\text{d}_{\text{model}}}}.
+\]
+典型值：$\text{d}_{\text{model}} = 768$ 时 $\eta^* \approx 3 \times 10^{-4}$；
+$\text{d}_{\text{model}} = 4096$ 时 $\eta^* \approx 1 \times 10^{-4}$。
+每次 scale up 前都要\textbf{重新扫描}。
+
+\subsection{$\mu$P's Promise / \cn{$\mu$P 的承诺}}
+
+\begin{definition}{$\mu$P (Maximal Update Parameterization) / \cn{最大更新参数化}}{ch7:def:mup}
+$\mu$P 是一套\textbf{重新缩放初始化、学习率、输出层比例}的参数化方案，
+由 Yang et al.（2022, \textit{Tensor Programs V}）提出。它保证：
+\begin{enumerate}
+  \item 激活、梯度、更新的尺度\textbf{与宽度 $n$ 无关}；
+  \item \textbf{最优超参}（$\eta^*$、$\beta^*$ 等）在宽度变化下不变；
+  \item 在小模型上调好的超参可\textbf{零样本迁移}到大模型。
+\end{enumerate}
+\end{definition}
+
+$\mu$P 与标准参数化（SP）的关键差异：
+
+\begin{center}
+\begin{tabular}{l c c}
+\toprule
+\tblhdr{\text{组件}} & \tblhdr{\text{标准参数化 (SP)}} & \tblhdr{$\mu$P} \\
+\midrule
+\text{隐层权重初始化 std} & $1/\sqrt{n}$ & $1/\sqrt{n}$ (\text{同 SP}) \\
+\text{输出层权重初始化 std} & $1/\sqrt{n}$ & $\bm{1/n}$ \\
+\text{隐层学习率 (Adam)} & $\eta$ & $\bm{\eta / n}$ \\
+\text{输出层 logit 乘子} & $1$ & $\bm{1/n}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{remark}
+\textbf{为什么 Adam 和 SGD 的学习率缩放不同？}
+
+隐层权重的梯度 $g_{ij}$ 量级为 $O(1/n)$。
+\begin{itemize}
+  \item \textbf{SGD}：更新量 $\Delta W = \eta \cdot g$，量级 $\eta / n$。
+  $n$ 个贡献累加到激活上恰好 $O(\eta)$——已经与 $n$ 无关，\textbf{不需要额外除以 $n$}。
+  \item \textbf{Adam}：先对梯度做归一化（除以 $\sqrt{\hat{v}}$），
+  抹掉了梯度本身的 $1/n$ 量级，使更新量变成 $O(\eta)$。
+  $n$ 个 $O(\eta)$ 的贡献累加到激活上变成 $O(n\eta)$——\textbf{随宽度爆炸}！
+  所以必须额外除以 $n$ 来补偿。
+\end{itemize}
+\end{remark}
+
+\subsection{$\mu$Transfer: Zero-Shot Hyperparameter Migration / \cn{$\mu$Transfer：超参零样本迁移}}
+
+\begin{templatebox}[$\mu$Transfer \text{工作流}]
+\begin{enumerate}
+  \item 选择\textbf{小 proxy 模型}：$\text{d}_{\text{model}} = 128$，约 10M 参数；
+  \item 在 proxy 上\textbf{扫描超参}：$\eta \in [10^{-5}, 10^{-2}]$，10 个点，每个跑 1000 steps；
+  \item 选最优 $\eta^*$（例如 $3 \times 10^{-3}$）；
+  \item 大 target 模型：$\text{d}_{\text{model}} = 4096$，8B 参数；
+  \item \textbf{直接用 $\eta^* = 3 \times 10^{-3}$} 训 target——\textbf{不再扫描}。
+\end{enumerate}
+\textbf{成本对比}：SP 在 8B 上扫 10 次 vs $\mu$P 在 10M 上扫 10 次，
+后者只有前者 $0.13\%$ 的算力消耗。
+\end{templatebox}
+
+% ── TikZ 图 5: μP 超参迁移示意图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  model/.style={draw, rounded corners=6pt, thick, minimum width=2cm, align=center},
+  arr/.style={-{Stealth[length=5pt]}, thick}
+]
+  % Small model
+  \node[model, fill=lightblue, text width=3cm, minimum height=2.5cm]
+    (small) at (0, 0)
+    {\textbf{Proxy}\\$\text{d}_{\text{model}}=128$\\$N=10\text{M}$\\[0.3em]
+     \footnotesize \text{扫 lr: 10 组}\\
+     \footnotesize \text{耗时: 几小时}\\
+     \footnotesize $\eta^*=3\times 10^{-3}$};
+
+  % Arrow with mu-P label
+  \draw[arr, redprimary, very thick] (2, 0) -- (5, 0)
+    node[midway, above, text=redprimary] {\textbf{$\mu$P \text{缩放规则}}}
+    node[midway, below, font=\footnotesize, text=textmuted]
+    {\text{自动调整 init/lr/logit scale}};
+
+  % Large model
+  \node[model, fill=lightgreen, text width=3cm, minimum height=2.5cm]
+    (large) at (7, 0)
+    {\textbf{Target}\\$\text{d}_{\text{model}}=4096$\\$N=8\text{B}$\\[0.3em]
+     \footnotesize \text{直接用 }$\eta^*$\\
+     \footnotesize \text{无需重新扫描}\\
+     \footnotesize \text{有理论保证}};
+
+  % Cost comparison
+  \node[draw, rounded corners=3pt, fill=bgaccent, text width=4cm, align=center,
+        font=\footnotesize] at (3.5, -2.8)
+    {\textbf{\text{成本节省}} \\[0.2em]
+     SP: \text{在 8B 上扫 10 次} \\
+     $\mu$P: \text{在 10M 上扫 10 次} \\[0.2em]
+     \textbf{\text{节省 }$\sim 800\times$\text{ 算力}}};
+\end{tikzpicture}
+\end{center}
+
+\subsection{Scope and Limitations / \cn{适用范围与局限性}}
+
+$\mu$P 并非万能的。需要区分哪些超参可以迁移，哪些不行：
+
+\begin{center}
+\begin{tabular}{l l}
+\toprule
+\tblhdr{可迁移的超参} & \tblhdr{不可迁移的超参} \\
+\midrule
+学习率 $\eta$ & 宽度 $d_{\text{model}}$ 本身 \\
+$\beta_1$, $\beta_2$ (Adam) & 深度（layer 数） \\
+Weight decay & Batch size（由 CBS 决定） \\
+Gradient clipping & 初始化 variance（$\mu$P 本身修改它） \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{warningbox}[\text{深度变化需要额外处理}]
+标准 $\mu$P \textbf{只保证 width invariance}，不保证 depth invariance。
+当模型深度变化时（如从 12 层到 48 层），学习率仍然可能需要微调。
+Bordelon 等人（2023）提出了 depth-$\mu$P 的扩展，但尚未被广泛采用。
+\end{warningbox}
+
+
+% ============================================================
+\section{Training Infrastructure: Batch Size and Learning Rate Schedule / \cn{训练基建：批大小与学习率调度}}
+\label{ch7:sec:infrastructure}
+% ============================================================
+
+缩放法则指导我们选择 $N$ 和 $D$，但实际训练还需要决定 batch size 和学习率调度。
+
+\subsection{Critical Batch Size / \cn{临界批大小}}
+
+\begin{definition}{Critical Batch Size / \cn{临界批大小}}{ch7:def:cbs}
+\vocabterm{Critical Batch Size}{临界批大小}（McCandlish et al., 2018）定义为：
+\[
+B_{\text{crit}} = \frac{\|\nabla L\|^2}{\E_\xi \|\nabla L_\xi - \nabla L\|^2},
+\]
+其中分子是\text{期望梯度范数的平方}，分母是\text{梯度方差}。
+$B_{\text{crit}}$ 是``\textbf{梯度信号被噪声压住}''的临界点——
+batch size 超过它之后，继续增大 batch 不再显著加速训练。
+\end{definition}
+
+% ── TikZ 图 6: CBS 效果示意 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  % Axes
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (9, 0)
+    node[right] {\text{Batch size}};
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (0, 5.5)
+    node[above] {\text{Total steps}};
+
+  % Ideal 1/B scaling
+  \draw[dashed, textmuted] plot [smooth]
+    coordinates {(1, 5) (2, 3.5) (3, 2.8) (4, 2.2) (5, 1.8) (6, 1.5) (7, 1.2) (8, 1.0)};
+  \node[textmuted, right, font=\footnotesize] at (8, 0.8) {\text{理想} $\propto 1/B$};
+
+  % Actual curve (diminishing returns)
+  \draw[very thick, defblue] plot [smooth]
+    coordinates {(1, 5) (2, 3.6) (3, 2.9) (4, 2.5) (5, 2.3) (6, 2.2) (7, 2.15) (8, 2.1)};
+  \node[defblue, right, font=\footnotesize] at (8.1, 2.1) {\text{实际}};
+
+  % CBS line
+  \draw[dashed, redprimary, thick] (4, 0) -- (4, 5.5);
+  \node[redprimary, below, font=\footnotesize] at (4, -0.3) {$B_{\text{crit}}$};
+
+  % Annotations
+  \draw[decorate, decoration={brace, amplitude=5pt, mirror}]
+    (1, -0.8) -- (3.8, -0.8)
+    node[midway, below=6pt, font=\footnotesize] {\text{有效区域：增大 }$B$\text{ 有帮助}};
+  \draw[decorate, decoration={brace, amplitude=5pt, mirror}]
+    (4.2, -0.8) -- (8, -0.8)
+    node[midway, below=6pt, font=\footnotesize] {\text{浪费区域：增大 }$B$\text{ 收益递减}};
+\end{tikzpicture}
+\end{center}
+
+$B_{\text{crit}}$ 的三个关键性质：
+
+\begin{enumerate}
+  \item $B_{\text{crit}}$ \textbf{随训练推进增大}——训练末期梯度更一致，能吸收更大 batch；
+  \item $B_{\text{crit}}$ 在不同任务上可差几个数量级——ImageNet 几千，LLM 预训练几百万；
+  \item $B_{\text{crit}}$ \textbf{与模型大小的关系较弱}——相近数据分布下模型变大 CBS 基本不变。
+\end{enumerate}
+
+\begin{example}{Critical Batch Size in LLaMA 3 / \cn{LLaMA 3 的临界批大小}}{ch7:ex:cbs-llama3}
+LLaMA 3 技术报告（2024）的实测数据：
+\begin{itemize}
+  \item 预训练 $B_{\text{crit}}$ 约 4M tokens；
+  \item 训练后期增加到 8M+；
+  \item 8B 和 70B 模型的 $B_{\text{crit}}$ 相近——\textbf{确实与模型大小弱相关}。
+\end{itemize}
+
+\textbf{实践指导}：训练初期用较小的 batch size，后期逐步增大。
+如果当前 $B$ 远超 $B_{\text{crit}}$，不如把多余的算力用于训练更多 step。
+\end{example}
+
+\subsection{WSD Schedule: The Modern Alternative to Cosine / \cn{WSD 调度：Cosine 的现代替代}}
+
+经典的 cosine 学习率调度有两个``致命''缺陷：
+\begin{itemize}
+  \item \textbf{总步数 $T$ 必须预先决定}——训到一半想继续训，lr 已经接近 0，只能重启；
+  \item \textbf{Scaling law 实验不友好}——测试同一 $N$ 不同 $D$ 的 loss，
+  每个 $D$ 都得跑一条完整的 cosine，不能共享 checkpoint。
+\end{itemize}
+
+\begin{definition}{WSD Schedule / \cn{WSD 调度}}{ch7:def:wsd}
+\vocabterm{WSD Schedule}{WSD 调度}（Warmup-Stable-Decay）分三段：
+\begin{enumerate}
+  \item \textbf{Warmup}（约 1\%）：$\eta$ 从 0 线性升到 $\eta_{\max}$；
+  \item \textbf{Stable}（约 89\%）：$\eta = \eta_{\max}$ 恒定；
+  \item \textbf{Decay}（约 10\%）：$\eta$ 线性或指数降到 0。
+\end{enumerate}
+\end{definition}
+
+% ── TikZ 图 7: WSD vs Cosine ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  % Axes
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (10, 0)
+    node[right] {\text{Training step}};
+  \draw[-{Stealth[length=5pt]}, thick] (0, 0) -- (0, 4.5)
+    node[above] {\text{Learning rate}};
+
+  % WSD schedule
+  \draw[very thick, defblue]
+    (0, 0) -- (0.5, 3.5)        % warmup
+    -- (7.5, 3.5)                % stable
+    -- (8.5, 0);                 % decay
+  \node[defblue, above] at (4, 3.7) {\textbf{WSD}};
+
+  % Cosine schedule
+  \draw[thick, dashed, exorange] plot [smooth, tension=0.5]
+    coordinates {(0, 0) (0.3, 3.5) (1.5, 3.45) (3, 3.1) (4.5, 2.5) (6, 1.7) (7, 1.0) (8, 0.4) (8.5, 0)};
+  \node[exorange, right] at (6.5, 1.2) {\text{Cosine}};
+
+  % Phase labels
+  \draw[dashed, textmuted] (0.5, 0) -- (0.5, 3.5);
+  \node[textmuted, below, font=\tiny] at (0.25, -0.3) {W};
+  \draw[dashed, textmuted] (7.5, 0) -- (7.5, 3.5);
+  \node[textmuted, below, font=\tiny] at (4, -0.3) {\text{Stable}};
+  \node[textmuted, below, font=\tiny] at (8, -0.3) {D};
+
+  % Continuation arrows
+  \draw[-{Stealth[length=4pt]}, thmgreen, thick]
+    (5, 3.5) -- (5, 4.2) node[above, font=\footnotesize] {\text{可随时暂停续训}};
+\end{tikzpicture}
+\end{center}
+
+\textbf{WSD 的三大优势}：
+
+\begin{enumerate}
+  \item \textbf{可续训}：stable 阶段是恒定 lr——任何时候暂停、换 data mixture、或续更长都可以；
+
+  \item \textbf{Scaling law 友好}：stable 阶段结束时，
+  尝试不同长度的 decay 各自产生一个 checkpoint，共享 stable 前缀，
+  算力节省 $5 \sim 10\times$；
+
+  \item \textbf{末期数据退火}：decay 阶段降低学习率的同时，
+  可以\textbf{切换到高质量数据}——这叫 \vocabterm{Cool-down}{冷却阶段}。
+  LLaMA 3.1、OLMo 2、Qwen 2.5 都采用了这种策略。
+\end{enumerate}
+
+\begin{keypoint}
+\textbf{现代训练标配}已从 Cosine 调度转向 WSD 调度：
+\begin{itemize}
+  \item 前 90\% 用广泛数据（CommonCrawl + 书 + 代码 + 网页），lr 高；
+  \item 后 10\% 用精选数据（教科书、指令、高质量网页），lr 降。
+\end{itemize}
+效果：模型学到广泛知识的同时，下游 benchmark 大幅改善。
+\end{keypoint}
+
+
+% ============================================================
+\section{Data-Constrained Scaling / \cn{数据受限下的缩放}}
+\label{ch7:sec:data-constrained}
+% ============================================================
+
+Chinchilla 要求 $D = 20N$。但当训练 100B 模型时需要 2T 高质量 token——
+高质量的互联网文本是有限资源。怎么办？
+
+三个选项：
+\begin{enumerate}
+  \item \textbf{重复训练}（多个 epoch）——同一份数据用多次；
+  \item \textbf{降低质量阈值}——接受更多噪声数据；
+  \item \textbf{合成数据}——用已有模型生成新的训练数据。
+\end{enumerate}
+
+\begin{theorem}{4-Epoch Rule / \cn{4 Epoch 规则}}{ch7:thm:4epoch}
+Muennighoff 等人（2023）通过系统实验得出：
+\begin{itemize}
+  \item 训练数据重复 $\le 4$ epoch 时，
+  loss 与使用 unique 数据训练的 loss \textbf{几乎相同}；
+  \item 超过 4 epoch 后，重复训练的收益\textbf{快速饱和}。
+\end{itemize}
+定量公式：
+\[
+L(N, D_{\text{unique}}, D_{\text{total}}) = L_\infty + \frac{A}{N^\alpha} + \frac{B}{D_{\text{eff}}^\beta},
+\]
+其中 $D_{\text{eff}} = D_{\text{unique}} \cdot (1 - e^{-\tau D_{\text{total}} / D_{\text{unique}}})$
+捕捉了重复收益衰减。
+\end{theorem}
+
+\begin{example}{Data-Constrained Training Decision / \cn{数据受限训练决策}}{ch7:ex:data-constrained}
+假设你有 100B unique tokens 的高质量数据，想用 $10^{22}$ FLOPs 训练。
+
+\textbf{按 4-epoch 规则}：最多重复 4 次，等效 $D_{\text{eff}} \approx 400\text{B}$ tokens。
+
+\textbf{应该选多大的模型？}
+\end{example}
+
+\begin{solution}
+如果等效数据量为 400B tokens，且希望接近 Chinchilla 最优：
+\[
+N \approx D_{\text{eff}} / 20 = 400\text{B} / 20 = 20\text{B \text{参数}}.
+\]
+验算 FLOPs：$C = 6 \times 20\text{B} \times 400\text{B} = 4.8 \times 10^{22}$。
+
+但原始预算只有 $10^{22}$ FLOPs。因此需要在模型大小和数据量之间权衡。
+实际可行的配置大约是 $N \approx 9\text{B}$，$D \approx 4 \times 100\text{B} = 400\text{B}$ tokens
+（重复 4 epoch），对应 $C = 6 \times 9\text{B} \times 400\text{B} \approx 2 \times 10^{22}$。
+
+更好的策略可能是：$N \approx 9\text{B}$，$D_{\text{unique}} = 100\text{B}$ 只训 $\sim 2$ epoch
+（$D_{\text{total}} = 200\text{B}$），$C = 6 \times 9\text{B} \times 200\text{B} \approx 10^{22}$ FLOPs。
+这在预算内且重复次数远低于 4 epoch 上限。
+\end{solution}
+
+
+% ============================================================
+\section{Putting It All Together: The Modern Training Stack / \cn{综合实践：现代训练栈}}
+\label{ch7:sec:modern-stack}
+% ============================================================
+
+将本章所有知识综合起来，现代大模型训练的完整决策流程如下：
+
+% ── TikZ 图 8: 现代训练决策流程图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=5pt, fill=bgcard,
+              text width=4.5cm, align=center, minimum height=1.6cm,
+              thick, text=textmain},
+  decision/.style={draw, diamond, aspect=2, fill=lightyellow,
+                   text width=2.5cm, align=center, thick, text=textmain,
+                   inner sep=2pt},
+  arr/.style={-{Stealth[length=5pt]}, thick, defblue}
+]
+  % Row 1
+  \node[box, fill=lightblue] (budget) at (0, 0)
+    {\textbf{\text{确定计算预算}} $C$\\[0.2em]
+     \footnotesize \text{GPU 数量} $\times$ \text{训练时间}};
+
+  \node[box, fill=lightgreen] (chinchilla) at (6, 0)
+    {\textbf{\text{Chinchilla 分配}}\\[0.2em]
+     $N^* = \sqrt{C/120}$\\
+     $D^* = 20N^*$};
+
+  % Row 2
+  \node[decision] (inference) at (3, -3)
+    {\footnotesize \text{高频推理?}};
+
+  \node[box, fill=bgaccent] (overtrain) at (7.5, -3)
+    {\textbf{\text{过训练}}\\[0.2em]
+     \footnotesize \text{减小 }$N$\text{, 增大 }$D/N$\\
+     \footnotesize $D/N = 100 \sim 2000$};
+
+  % Row 3
+  \node[box] (mup) at (0, -6)
+    {\textbf{$\mu$P Transfer}\\[0.2em]
+     \footnotesize \text{小模型调超参}\\
+     \footnotesize \text{大模型直接用}};
+
+  \node[box] (wsd) at (5, -6)
+    {\textbf{\text{WSD 调度}}\\[0.2em]
+     \footnotesize \text{Stable 阶段 +}\\
+     \footnotesize \text{Cool-down 数据退火}};
+
+  \node[box] (cbs) at (10, -6)
+    {\textbf{\text{CBS 指导}}\\[0.2em]
+     \footnotesize $B \le B_{\text{crit}}$\\
+     \footnotesize \text{末期可增大 batch}};
+
+  % Arrows
+  \draw[arr] (budget) -- (chinchilla);
+  \draw[arr] (chinchilla) -- (inference);
+  \draw[arr] (inference) -- (overtrain) node[midway, above, font=\footnotesize] {\text{Yes}};
+  \draw[arr] (inference) -- ++(0, -1.5) -- (mup.north -| 0, -4.5)
+    node[midway, left, font=\footnotesize] {\text{No: \text{用 Chinchilla}}};
+  \draw[arr] (mup) -- (wsd);
+  \draw[arr] (wsd) -- (cbs);
+  \draw[arr] (overtrain.south) -- (wsd.north -| 7.5, -4.5) -- (wsd.north east);
+\end{tikzpicture}
+\end{center}
+
+\begin{templatebox}[\text{现代大模型训练 Checklist}]
+\begin{enumerate}
+  \item \textbf{确定算力预算} $C$（GPU 数 $\times$ 时间）；
+  \item \textbf{Chinchilla 初始分配}：$N^* \approx \sqrt{C/120}$，$D^* \approx 20N^*$；
+  \item \textbf{推理优化调整}：如果是高频推理场景，减小 $N$，增大 $D/N$；
+  \item \textbf{$\mu$P 参数化}：在小 proxy 模型上调超参，$\mu$Transfer 到大模型；
+  \item \textbf{WSD 调度}：Warmup (1\%) + Stable (89\%) + Decay (10\%)；
+  \item \textbf{Cool-down 数据切换}：Decay 阶段切高质量数据；
+  \item \textbf{CBS 指导 batch size}：$B \le B_{\text{crit}}$，末期可逐步增大；
+  \item \textbf{数据受限}：重复数据 $\le 4$ epoch，否则考虑合成数据。
+\end{enumerate}
+\end{templatebox}
+
+
+% ============================================================
+\section{Summary / \cn{本章小结}}
+\label{ch7:sec:summary}
+% ============================================================
+
+\begin{keypoint}
+\textbf{本章核心要点}：
+\begin{enumerate}
+  \item \textbf{三轴幂律}（Kaplan 2020）：
+  $L(N)$、$L(D)$、$L(C)$ 都是幂律关系，log-log 下是直线，斜率 $= -\alpha$。
+
+  \item \textbf{Chinchilla 法则}（Hoffmann 2022）：
+  $\boxed{D^* \approx 20 N^*}$——每个参数配 20 个 token。
+  推翻了 Kaplan ``优先堆参数''的建议。
+
+  \item \textbf{过训练策略}：考虑推理成本时，$D/N$ 应远大于 20。
+  LLaMA 3 8B 用 $D/N = 1875$，以训练成本换推理效率。
+
+  \item \textbf{$\mu$P 与 $\mu$Transfer}：让最优超参与模型宽度无关。
+  小模型调参，大模型直接用——省 $800\times$ 算力。
+
+  \item \textbf{WSD 调度}：可续训、scaling law 友好、支持 cool-down。
+  现代主流（LLaMA 3.1、OLMo 2、Qwen 2.5）均使用。
+
+  \item \textbf{实用方法论}：
+  选格点 $\to$ 超参扫描 $\to$ tuning-adjusted loss $\to$ log-log 拟合 $\to$ 外推预测。
+\end{enumerate}
+\end{keypoint}
+
+
+% ============================================================
+\section{Exercises / \cn{练习题}}
+\label{ch7:sec:exercises}
+% ============================================================
+
+\begin{exercise}{Power Law Computation / \cn{幂律计算}}{ch7:exer:power-law-compute}
+假设 $L(N) = 5.0 \times N^{-0.076}$。
+
+\begin{enumerate}[label=(\alph*)]
+  \item 当 $N = 1\text{B}$ 时，$L$ 的值是多少？
+  \item $N$ 从 1B 增长到 10B，loss 降低了百分之多少？
+  \item 要让 loss 降到 $N = 1\text{B}$ 时的一半，需要多大的 $N$？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}[label=(\alph*)]
+  \item $L(10^9) = 5.0 \times (10^9)^{-0.076} = 5.0 \times 10^{-0.684} \approx 5.0 \times 0.207 = 1.035$。
+
+  \item $L(10^{10}) / L(10^9) = (10^{10}/10^9)^{-0.076} = 10^{-0.076} \approx 0.839$。
+  降低了约 $16.1\%$。
+
+  \item 需要 $L(N') = L(N)/2$，即 $(N'/N)^{-0.076} = 0.5$。
+  \[
+  N'/N = 0.5^{-1/0.076} = 2^{1/0.076} = 2^{13.16} \approx 9170.
+  \]
+  需要 $N' \approx 9170 \times 1\text{B} \approx 9.2\text{T}$ 参数——
+  这体现了幂律下\textbf{极强的边际递减}。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{Chinchilla Optimal Planning / \cn{Chinchilla 最优规划}}{ch7:exer:chinchilla-plan}
+你的团队有 $C = 6 \times 10^{21}$ FLOPs 的预算。
+
+\begin{enumerate}[label=(\alph*)]
+  \item 按 Chinchilla 最优，模型应该有多少参数？训练多少 tokens？
+  \item 如果该模型每天需要处理 100 万次推理请求，
+  每次生成 500 tokens，每月的推理 FLOPs 是多少？
+  与训练 FLOPs 比较。
+  \item 基于 (b) 的分析，你会选择过训练吗？如果是，建议的 $N$ 和 $D$ 是多少？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}[label=(\alph*)]
+  \item $N^* = \sqrt{C/120} = \sqrt{6 \times 10^{21}/120} = \sqrt{5 \times 10^{19}} \approx 7.1 \times 10^9 \approx 7.1\text{B}$。
+
+  $D^* = 20 \times N^* = 20 \times 7.1\text{B} = 142\text{B}$ tokens。
+
+  \item 每次推理的 FLOPs $\approx 2N \times 500 = 2 \times 7.1\text{B} \times 500 = 7.1 \times 10^{12}$ FLOPs。
+
+  每天 $10^6$ 次推理：$10^6 \times 7.1 \times 10^{12} = 7.1 \times 10^{18}$ FLOPs/天。
+
+  每月：$7.1 \times 10^{18} \times 30 = 2.1 \times 10^{20}$ FLOPs/月。
+
+  训练 FLOPs 为 $6 \times 10^{21}$，推理一个月的 FLOPs 约为训练的 $3.5\%$。
+  \textbf{一年半}后推理总 FLOPs 就超过训练 FLOPs。
+
+  \item 是的，应该过训练。比如选择 $N = 2\text{B}$，$D = C/(6N) = 6 \times 10^{21}/(6 \times 2 \times 10^9) = 5 \times 10^{11} = 500\text{B}$ tokens。
+  $D/N = 250$，推理成本降为原来的 $2/7.1 \approx 28\%$。
+  一年后节省的推理 FLOPs 远超额外训练带来的 loss 微增。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{$\mu$P Transfer Design / \cn{$\mu$P 迁移设计}}{ch7:exer:mup-design}
+你计划训练一个 $\text{d}_{\text{model}} = 4096$、$n_{\text{layers}} = 32$ 的模型。
+
+\begin{enumerate}[label=(\alph*)]
+  \item 在标准参数化（SP）下，如果 $\text{d}_{\text{model}} = 768$ 时最优 $\eta^* = 3 \times 10^{-4}$，
+  估算 $\text{d}_{\text{model}} = 4096$ 时的最优 $\eta$。
+  \item 如果改用 $\mu$P，proxy 模型应该怎么设计？
+  \item $\mu$P 能否迁移层数（depth）？如果不能，如何处理？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}[label=(\alph*)]
+  \item SP 下 $\eta \propto 1/\sqrt{\text{d}_{\text{model}}}$：
+  \[
+  \eta^*(4096) \approx 3 \times 10^{-4} \times \sqrt{\frac{768}{4096}}
+  = 3 \times 10^{-4} \times 0.433 \approx 1.3 \times 10^{-4}.
+  \]
+
+  \item Proxy 模型保持 \textbf{相同的深度}（$n_{\text{layers}} = 32$），
+  只缩小宽度：$\text{d}_{\text{model}} = 128$。这样 proxy 约 $128^2 \times 32 / 4096^2 / 32 \approx 0.1\%$
+  的参数量。在 proxy 上扫 lr，得到 $\eta^*$，直接用到 target。
+
+  \item 标准 $\mu$P \textbf{不保证 depth invariance}。如果 target 的层数与 proxy 不同，
+  需要：(1) 使用 depth-$\mu$P 扩展（Bordelon 2023）；
+  (2) 或者保持 proxy 和 target 的深度相同，只变宽度。
+  实践中推荐方案 (2)。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{WSD vs.\ Cosine Analysis / \cn{WSD 与 Cosine 分析}}{ch7:exer:wsd-cosine}
+\begin{enumerate}[label=(\alph*)]
+  \item 使用 cosine 调度训练到一半时，你发现模型需要更多数据。为什么这在 cosine 下是个问题？
+  WSD 如何解决？
+  \item 设计一个 scaling law 实验：固定 $N = 100\text{M}$，
+  测试 $D \in \{1\text{B}, 5\text{B}, 10\text{B}, 50\text{B}\}$。
+  解释 WSD 如何让这四个实验共享大部分计算。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}[label=(\alph*)]
+  \item Cosine 调度的 lr 在训到 $T/2$ 时已经降到了 $\eta_{\max}/2$，
+  如果继续训练到 $2T$，后半段的 lr 已经接近 0，几乎不学习。
+  唯一的选择是重新从头训练（选更大的 $T$），浪费之前的全部计算。
+
+  WSD 的 stable 阶段维持恒定 lr——你可以在任何时候决定``再训更久''，
+  只需延长 stable 阶段然后重新做 decay 即可。
+
+  \item 使用 WSD：
+  \begin{itemize}
+    \item 先训一个 stable 阶段直到 50B tokens（lr 恒定）；
+    \item 在 $D = 1\text{B}$、$5\text{B}$、$10\text{B}$、$50\text{B}$ 四个时刻各``分叉''一个 checkpoint，
+    分别做独立的短 decay；
+    \item 四个实验共享了 stable 阶段的全部计算，只有 decay 阶段是独立的。
+    decay 只占 10\%，所以总共节省了约 $4 \times 90\% - 90\% = 270\%$ 的算力，
+    即相当于节省了 $3$ 份完整训练的成本。
+  \end{itemize}
+\end{enumerate}
+\end{solution}

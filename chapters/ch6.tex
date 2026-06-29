@@ -1,0 +1,1262 @@
+% ============================================================
+% Chapter 6 — Inference Optimization / 推理优化
+% Sources: Notion "Alisa's book of LLMs" §Inference + CS336 ch10
+% ============================================================
+
+\chapter{Inference Optimization / \cn{推理优化}}
+\label{ch6:main}
+
+\begin{examtip}[本章知识要点]
+推理（inference）是大语言模型从训练到实际部署的关键环节。本章覆盖以下核心主题：
+\begin{itemize}
+  \item \textbf{两阶段模型}：Prefill（compute-bound）与 Decode（memory-bound）的本质差异
+  \item \textbf{Batching \& Packing}：连续批处理、选择性批处理、序列打包等吞吐优化策略
+  \item \textbf{Speculative Decoding}：利用 draft 模型加速推理，且保持分布完全无损
+  \item \textbf{KV Cache}：自回归解码的核心缓存机制，及 GQA/MQA/MLA 等压缩方案
+  \item \textbf{Sampling Strategies}：temperature、top-$k$、top-$p$ 等采样策略
+  \item \textbf{Flash Attention}：IO 感知的精确注意力算法，将显存从 $O(n^2)$ 降至 $O(n)$
+\end{itemize}
+\end{examtip}
+
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch6:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+Latency & 延迟 & 完成单个请求所需的时间 \\
+Throughput & 吞吐量 & 单位时间内处理的 token 或请求数 \\
+Prefill & 预填充 & 一次性处理 prompt 的阶段 \\
+Decode & 解码 & 自回归逐 token 生成的阶段 \\
+Continuous Batching & 连续批处理 & 动态插入/移除请求的调度方式 \\
+Sequence Packing & 序列打包 & 将多条序列拼接以减少 padding 浪费 \\
+Speculative Decoding & 投机解码 & 用小模型草拟、大模型验证的加速方法 \\
+Rejection Sampling & 拒绝采样 & 保证输出分布无损的采样技巧 \\
+KV Cache & KV 缓存 & 缓存历史 Key/Value 以避免重复计算 \\
+Multi-Query Attention & 多查询注意力 & 所有 Q 头共享一组 K/V \\
+Grouped Query Attention & 分组查询注意力 & 多个 Q 头分组共享 K/V \\
+Multi-Head Latent Attention & 多头潜变量注意力 & 将 K/V 压缩到低维潜空间 \\
+PagedAttention & 分页注意力 & 类 OS 虚拟内存的 KV 缓存管理 \\
+Temperature & 温度 & 控制采样随机性的缩放系数 \\
+Top-$k$ Sampling & Top-$k$ 采样 & 仅从概率最高的 $k$ 个 token 中采样 \\
+Nucleus Sampling & 核采样 & 从累积概率不超过 $p$ 的最小集合中采样 \\
+Flash Attention & 闪存注意力 & 利用 tiling 和 SRAM 的 IO 感知注意力 \\
+Online Softmax & 在线 Softmax & 分块计算 softmax 的数值稳定算法 \\
+Arithmetic Intensity & 算术强度 & FLOPs 与内存访问字节数之比 \\
+Roofline Model & 屋脊线模型 & 分析算力与带宽瓶颈的性能模型 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{Prefill vs.\ Decode: Two Phases of Inference / \cn{推理的两个阶段}}
+\label{ch6:sec:two-phases}
+% ============================================================
+
+在理解任何推理优化之前，必须先认识 LLM 推理的两阶段结构。
+
+\begin{definition}{Latency and Throughput / \cn{延迟与吞吐量}}{ch6:def:latency-throughput}
+\begin{itemize}
+  \item \vocabterm{Latency}{延迟}：完成单个请求所需的时间（秒）。
+  \item \vocabterm{Throughput}{吞吐量}：单位时间内处理的 token 或请求总数（tokens/second）。
+\end{itemize}
+推理优化的目标是：\textbf{在不降低输出质量的前提下，同时降低延迟和提高吞吐量}。
+\end{definition}
+
+\subsection{Prefill and Decode / \cn{预填充与解码}}
+\label{ch6:subsec:prefill-decode}
+
+LLM 推理的每次生成过程由两个阶段组成：
+
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.5cm]
+  % Prefill
+  \node[draw, rounded corners=4pt, fill=lightblue, text width=5.5cm, align=center,
+        minimum height=2.2cm, thick] (pre)
+    {\textbf{Prefill}（\text{预填充}）\\[0.3em]
+     \small 一次性并行处理所有 prompt token\\
+     计算每个 token 的 $Q$/$K$/$V$ + attention\\[0.2em]
+     \textcolor{defblue}{\textbf{Compute-bound}} --- GPU 跑得满};
+
+  % Decode
+  \node[draw, rounded corners=4pt, fill=bgaccent, text width=5.5cm, align=center,
+        minimum height=2.2cm, thick, right=2cm of pre] (dec)
+    {\textbf{Decode}（\text{解码}）\\[0.3em]
+     \small 每步只生成 1 个新 token\\
+     需读取整个 KV cache\\[0.2em]
+     \textcolor{exorange}{\textbf{Memory-bound}} --- HBM 带宽瓶颈};
+
+  \draw[-{Stealth[length=6pt]}, thick, color=redprimary] (pre) -- node[above, font=\small] {\text{自回归}} (dec);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Arithmetic Intensity / \cn{算术强度}}
+\label{ch6:subsec:arithmetic-intensity}
+
+\begin{definition}{Arithmetic Intensity / \cn{算术强度}}{ch6:def:ai}
+\vocabterm{Arithmetic Intensity}{算术强度}（AI）定义为一个算子的计算量与内存访问量之比：
+\[
+  \text{AI} = \frac{\text{FLOPs}}{\text{bytes accessed}}
+\]
+AI 越高，说明算子\textbf{计算密集}；AI 越低，说明算子\textbf{内存密集}。
+\end{definition}
+
+以 $d_{\text{model}} = 4096$、context 长度 $T = 2048$ 为例：
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & \textbf{Prefill} & \textbf{Decode}（\text{单 token}） \\
+\midrule
+\text{计算量 FLOPs/token} & $\sim 10^{9}$ & $\sim 10^{9}$ \\
+\text{内存访问（读 KV cache）} & $0$（\text{共用}） & $\sim 5 \times 10^{7}$ \text{字节/层} \\
+\text{算术强度 (FLOPs/byte)} & $\sim 100$ & $\sim 1$ \\
+\text{瓶颈} & \text{计算} & \textbf{\text{内存带宽}} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keypoint}
+Decode 阶段的算术强度仅约 1，GPU 的 Tensor Core 大部分时间在\textbf{等数据从 HBM 搬运过来}。这个事实是理解后续所有推理优化技术的根基。
+\end{keypoint}
+
+\subsection{Roofline Analysis / \cn{屋脊线分析}}
+\label{ch6:subsec:roofline}
+
+\vocabterm{Roofline Model}{屋脊线模型} 用一条折线描述硬件上的理论性能上界：
+
+\begin{theorem}{Roofline Model / \cn{屋脊线模型}}{ch6:thm:roofline}
+\[
+  \text{Performance} = \min\!\big(\text{AI} \times \text{Bandwidth},\; \text{Peak FLOPs}\big)
+\]
+其中 AI 为算术强度，Bandwidth 为 HBM 带宽，Peak FLOPs 为硬件峰值算力。
+\end{theorem}
+
+以 H100 SXM5（bf16 Tensor Core 峰值 $\approx 989$ TF/s，HBM 带宽 $\approx 3.35$ TB/s）为例，拐点算术强度为：
+\[
+  \text{AI}^{*} = \frac{989 \times 10^{12}}{3.35 \times 10^{12}} \approx 295
+\]
+
+% ── Roofline 图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+  \draw[-{Stealth[length=5pt]}, thick] (0,0) -- (10,0)
+    node[right] {\text{算术强度 (FLOPs/byte)}};
+  \draw[-{Stealth[length=5pt]}, thick] (0,0) -- (0,5.5)
+    node[above, align=center] {\text{性能}\\(TF/s)};
+
+  % Bandwidth-bound slope
+  \draw[defblue, very thick] (0,0) -- (5.5,4.8);
+  % Compute-bound flat
+  \draw[redprimary, very thick] (5.5,4.8) -- (9.5,4.8);
+
+  % Labels
+  \node[font=\scriptsize, color=defblue, rotate=41] at (2.2,2.3) {\text{带宽限制区}};
+  \node[font=\scriptsize, color=redprimary] at (7.5,5.15) {\text{计算限制区}};
+
+  % Peak line
+  \draw[dashed, color=textmuted] (0,4.8) -- (5.5,4.8);
+  \node[left, font=\scriptsize, color=textmuted] at (0,4.8) {989 TF/s};
+
+  % Ridge point
+  \filldraw[redprimary] (5.5,4.8) circle (3pt);
+  \node[below, font=\scriptsize] at (5.5,-0.1) {$\text{AI}^{*} \approx 330$};
+
+  % Decode point
+  \filldraw[exorange] (0.2, 0.17) circle (3pt);
+  \node[right, font=\scriptsize, color=exorange] at (0.35, 0.5) {Decode (AI$\approx$1)};
+
+  % Prefill point
+  \filldraw[thmgreen] (2.0, 1.74) circle (3pt);
+  \node[right, font=\scriptsize, color=thmgreen] at (2.15, 2.05) {Prefill (AI$\approx$100)};
+\end{tikzpicture}
+\end{center}
+
+\begin{warningbox}[Decode 的性能困境]
+Decode 的 AI $\approx 1$，在 H100 上只能跑到约 3 TF/s，仅为峰值的 \textbf{0.3\%}。这就是为什么 batch size 放大、KV cache 优化、speculative decoding 都是\textbf{必须的}优化。
+\end{warningbox}
+
+
+% ============================================================
+\section{Batching \& Packing / \cn{批处理与序列打包}}
+\label{ch6:sec:batching}
+% ============================================================
+
+由于 decode 阶段是 memory-bound 的，增大 batch size 可以在同一次内存读取中处理更多请求，从而提高吞吐量。本节介绍四种批处理策略。
+
+\subsection{Traditional Batching / \cn{传统批处理}}
+\label{ch6:subsec:traditional-batching}
+
+\begin{definition}{Traditional Batching / \cn{传统批处理}}{ch6:def:trad-batch}
+\vocabterm{Traditional Batching}{传统批处理}：收集 $N$ 个请求组成一个 batch，一起处理，\textbf{等所有请求都完成后}，再收集下一批。
+\end{definition}
+
+传统批处理的核心问题：如果 batch 中一条序列生成 500 个 token，另一条只生成 10 个 token，短序列在完成后会\textbf{空等}（idle），浪费 GPU 时间和显存。
+
+% ── 静态批处理浪费 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, x=0.45cm, y=0.7cm]
+  % Title
+  \node[font=\small\bfseries, anchor=west] at (0, 1) {\text{传统批处理：padding 浪费}};
+
+  % Requests
+  \foreach \i/\w/\lab in {0/8/Req A, 1/3/Req B, 2/6/Req C, 3/2/Req D} {
+    % Active tokens
+    \fill[defblue!40] (0, -\i) rectangle ({\w}, {-\i+0.7});
+    \draw[defblue, thick] (0, -\i) rectangle ({\w}, {-\i+0.7});
+    % Padding
+    \fill[textmuted!20, pattern=north east lines, pattern color=textmuted!40]
+      ({\w}, -\i) rectangle (8.5, {-\i+0.7});
+    \draw[textmuted!60, thick] ({\w}, -\i) rectangle (8.5, {-\i+0.7});
+    % Label
+    \node[left, font=\scriptsize] at (-0.3, {-\i+0.35}) {\lab};
+  }
+
+  % Legend
+  \fill[defblue!40] (10, 0) rectangle (10.8, 0.5);
+  \draw[defblue, thick] (10, 0) rectangle (10.8, 0.5);
+  \node[right, font=\scriptsize] at (11, 0.25) {\text{有效计算}};
+  \fill[textmuted!20, pattern=north east lines, pattern color=textmuted!40]
+    (10, -0.8) rectangle (10.8, -0.3);
+  \draw[textmuted!60, thick] (10, -0.8) rectangle (10.8, -0.3);
+  \node[right, font=\scriptsize] at (11, -0.55) {\text{padding 浪费}};
+
+  % Time axis
+  \draw[-{Stealth[length=4pt]}, thick] (0, -3.7) -- (9, -3.7)
+    node[right, font=\scriptsize] {\text{时间}};
+\end{tikzpicture}
+\end{center}
+
+
+\subsection{Continuous Batching / \cn{连续批处理}}
+\label{ch6:subsec:continuous-batching}
+
+\begin{definition}{Continuous Batching / \cn{连续批处理}}{ch6:def:cont-batch}
+\vocabterm{Continuous Batching}{连续批处理}：每个 decode step 都重新选择当前活跃的请求——\textbf{完成的请求立即退出，新请求立即加入}，batch 始终保持满载。
+\end{definition}
+
+% ── 连续批处理时间线 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, x=0.8cm, y=0.6cm]
+  % Title
+  \node[font=\small\bfseries, anchor=west] at (-1.5, 1.5) {\text{连续批处理时间线}};
+
+  % Time steps
+  \foreach \t in {0,...,7} {
+    \node[draw, minimum size=0.45cm, fill=bgcard, font=\scriptsize, thick] at (\t, 0.6) {\t};
+  }
+  \node[left, font=\scriptsize, color=textmuted] at (-0.5, 0.6) {step};
+
+  % Request A: step 0-3
+  \draw[defblue, very thick, line cap=round] (0, -0.2) -- (3.0, -0.2);
+  \filldraw[defblue] (3.0, -0.2) circle (2.5pt);
+  \node[left, font=\scriptsize] at (-0.5, -0.2) {Req A};
+
+  % Request B: step 0-6
+  \draw[thmgreen, very thick, line cap=round] (0, -0.8) -- (6.0, -0.8);
+  \filldraw[thmgreen] (6.0, -0.8) circle (2.5pt);
+  \node[left, font=\scriptsize] at (-0.5, -0.8) {Req B};
+
+  % Request C: step 1-5
+  \draw[exorange, very thick, line cap=round] (1, -1.4) -- (5.0, -1.4);
+  \filldraw[exorange] (5.0, -1.4) circle (2.5pt);
+  \node[left, font=\scriptsize] at (-0.5, -1.4) {Req C};
+
+  % Request D: step 3-7 (fills A's slot)
+  \draw[vocabpurple, very thick, line cap=round] (3.0, -2.0) -- (7.0, -2.0);
+  \filldraw[vocabpurple] (7.0, -2.0) circle (2.5pt);
+  \node[left, font=\scriptsize] at (-0.5, -2.0) {Req D};
+
+  % Request E: step 5-7 (fills C's slot)
+  \draw[redprimary, very thick, line cap=round] (5.0, -2.6) -- (7.0, -2.6);
+  \filldraw[redprimary] (7.0, -2.6) circle (2.5pt);
+  \node[left, font=\scriptsize] at (-0.5, -2.6) {Req E};
+
+  % Annotations
+  \draw[-{Stealth[length=3pt]}, dashed, color=textmuted, thin]
+    (3.1, -0.2) -- (3.1, -1.8) node[right, font=\tiny, pos=0.5] {\text{A 完成}};
+  \draw[-{Stealth[length=3pt]}, dashed, color=textmuted, thin]
+    (5.1, -1.4) -- (5.1, -2.4) node[right, font=\tiny, pos=0.5] {\text{C 完成}};
+\end{tikzpicture}
+\end{center}
+
+vLLM、TGI、TensorRT-LLM 等主流推理框架都实现了 continuous batching，吞吐量提升 2--5$\times$。
+
+与传统批处理相比，continuous batching 的关键优势在于\textbf{GPU 利用率}：每个 decode step 都有尽可能多的活跃请求，避免了短序列等待长序列的浪费。
+
+\subsection{Selective Batching / \cn{选择性批处理}}
+\label{ch6:subsec:selective-batching}
+
+\begin{definition}{Selective Batching / \cn{选择性批处理}}{ch6:def:selective-batch}
+\vocabterm{Selective Batching}{选择性批处理}：智能地将处于 prefill 阶段和 decode 阶段的请求混合在一起处理。
+\end{definition}
+
+其核心思想是：prefill 是 compute-heavy 的，而 decode 是 memory-bound 的。将两者混合调度可以同时利用 GPU 的计算能力和内存带宽，避免任何一种资源闲置。
+
+\subsection{Sequence Packing \& Token-Budget Batching / \cn{序列打包与 Token 预算批处理}}
+\label{ch6:subsec:packing}
+
+\begin{definition}{Sequence Packing / \cn{序列打包}}{ch6:def:packing}
+\vocabterm{Sequence Packing}{序列打包}：将多条短序列\textbf{拼接}到一条最大长度的序列中，使用注意力掩码（attention mask）防止跨序列的信息泄漏。
+\end{definition}
+
+\begin{definition}{Token-Budget Batching / \cn{Token 预算批处理}}{ch6:def:token-budget}
+\vocabterm{Token-Budget Batching}{Token 预算批处理}：将样本组成 batch，使得每个 batch 中的总 token 数（对齐到 batch 内最长序列后）不超过预设预算。
+\end{definition}
+
+这种策略在微调（finetuning）中尤其常见，因为 GPU 显存由 $\text{batch\_size} \times \text{sequence\_length}$ 决定，token-budget batching 可以最大化显存利用率。
+
+\begin{warningbox}[Packing 的注意力掩码]
+使用 sequence packing 时，必须确保注意力掩码（attention mask）正确设置：同一条拼接序列中的不同样本之间\textbf{不能互相 attend}。否则会导致信息泄漏（cross-contamination），模型会学到虚假的跨样本相关性。实现上通常使用 block-diagonal 的因果掩码。
+\end{warningbox}
+
+
+% ============================================================
+\section{Speculative Decoding / \cn{投机解码}}
+\label{ch6:sec:speculative}
+% ============================================================
+
+\vocabterm{Speculative Decoding}{投机解码} 是近年来最优雅的推理加速技术之一。它利用 decode 阶段 GPU 有\textbf{空闲计算}这一事实，在不改变输出分布的前提下实现 2--4$\times$ 加速。
+
+\subsection{Core Idea / \cn{核心思想}}
+\label{ch6:subsec:spec-core}
+
+\begin{keypoint}
+Speculative decoding 的核心观察：decode 是 memory-bound 的，GPU 有大量闲置计算能力。如果能\textbf{提前准备好多个候选 token}，让 target 模型\textbf{一次 forward pass 并行打分}，就能把多个 token 的生成摊到一次内存读取中。
+\end{keypoint}
+
+算法分三步：
+\begin{enumerate}
+  \item 用\textbf{小 draft 模型} $q$（例如 1B 辅助 70B）快速生成 $K$ 个候选 token $\tilde{x}_{t+1}, \ldots, \tilde{x}_{t+K}$；
+  \item 用\textbf{大 target 模型} $p$ 一次 forward pass，得到 $p(\cdot \mid x_{1:t+i})$ for $i = 0, 1, \ldots, K$；
+  \item 通过 \vocabterm{rejection sampling}{拒绝采样} 从前往后逐个接受或拒绝每个候选。
+\end{enumerate}
+
+% ── 投机解码流程图 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.4cm,
+  block/.style={draw, rounded corners=3pt, thick, minimum height=0.9cm, align=center},
+  arrow/.style={-{Stealth[length=5pt]}, thick}]
+
+  % Draft model
+  \node[block, fill=lightblue, text width=3.5cm] (draft)
+    {\textbf{Draft Model} $q$\\(\text{小模型，如 1B})};
+  \node[below=0.15cm of draft, font=\scriptsize, color=textmuted] (dlabel) {\text{快速生成 $K$ 个候选 token}};
+
+  % Candidates
+  \node[right=1.8cm of draft] (cand) {};
+  \node[draw, fill=bgaccent, minimum width=0.6cm, minimum height=0.6cm, font=\scriptsize] at ([yshift=0.4cm]cand) (c1) {$\tilde{x}_1$};
+  \node[draw, fill=bgaccent, minimum width=0.6cm, minimum height=0.6cm, font=\scriptsize, right=0.1cm of c1] (c2) {$\tilde{x}_2$};
+  \node[draw, fill=bgaccent, minimum width=0.6cm, minimum height=0.6cm, font=\scriptsize, right=0.1cm of c2] (c3) {$\tilde{x}_3$};
+  \node[draw, fill=bgaccent, minimum width=0.6cm, minimum height=0.6cm, font=\scriptsize, right=0.1cm of c3] (c4) {$\tilde{x}_4$};
+  \node[above=0.1cm of c2, font=\scriptsize, color=textmuted] {\text{候选 tokens}};
+
+  % Target model
+  \node[block, fill=lightgreen, text width=3.5cm, right=1.8cm of c4] (target)
+    {\textbf{Target Model} $p$\\(\text{大模型，如 70B})};
+  \node[below=0.15cm of target, font=\scriptsize, color=textmuted] {\text{一次 forward 并行验证}};
+
+  % Verification
+  \node[block, fill=lightpurple, text width=4cm, below=1.5cm of c3] (verify)
+    {\textbf{Rejection Sampling}\\$\text{以 } \min\!\left(1, \frac{p(\tilde{x})}{q(\tilde{x})}\right) \text{ 接受}$};
+
+  % Result
+  \node[block, fill=bgaccent, text width=2.5cm, below=0.6cm of verify] (result)
+    {\text{接受的 tokens}\\$+$ \text{1 个修正 token}};
+
+  % Arrows
+  \draw[arrow] (draft) -- (c1);
+  \draw[arrow] (c4) -- (target);
+  \draw[arrow, color=defblue] (target.south) -- ++(0,-0.5) -| (verify.east);
+  \draw[arrow, color=exorange] (c2.south) -- ++(0,-0.3) -| (verify.west);
+  \draw[arrow] (verify) -- (result);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Rejection Sampling: Why It Is Lossless / \cn{拒绝采样：为什么分布无损}}
+\label{ch6:subsec:spec-rejection}
+
+\begin{theorem}{Speculative Decoding Preserves the Target Distribution / \cn{投机解码保持目标分布}}{ch6:thm:spec-lossless}
+对每个候选 token $\tilde{x}$，按以下规则决定是否接受：
+\begin{itemize}
+  \item 以概率 $\min\!\left(1, \dfrac{p(\tilde{x} \mid h)}{q(\tilde{x} \mid h)}\right)$ \textbf{接受}该 token；
+  \item 否则\textbf{拒绝}，从修正分布重新采样一个 token：
+  \[
+    \tilde{p}(x) \propto \max\!\big(0,\; p(x \mid h) - q(x \mid h)\big)
+  \]
+\end{itemize}
+\textbf{结论}：最终生成的 token 分布 $=$ target 模型 $p$ 直接生成的分布——\textbf{完全无损}。
+\end{theorem}
+
+\begin{example}{Proving Speculative Decoding is Lossless / \cn{证明投机解码无损}}{ch6:ex:spec-proof}
+我们需要证明：对任意 token $x$，通过投机解码最终选中 $x$ 的概率恰好等于 $p(x)$。
+
+总概率由两部分构成：
+
+\textbf{Case 1}（$x$ 被 draft 模型采出并被接受）：
+\[
+  q(x) \cdot \min\!\left(1, \frac{p(x)}{q(x)}\right) = \min\!\big(q(x),\; p(x)\big)
+\]
+
+\textbf{Case 2}（某 token $x'$ 被拒绝后，从修正分布中采出 $x$）：
+
+拒绝 $x'$ 的概率为：
+\[
+  q(x') \cdot \left(1 - \frac{p(x')}{q(x')}\right) = q(x') - p(x') \quad (\text{当 } q(x') > p(x'))
+\]
+
+总拒绝概率为 $\sum_{x'} \max\!\big(0,\; q(x') - p(x')\big)$。由于 $p$ 和 $q$ 都归一化为 1，这个值也等于 $\sum_{x'} \max\!\big(0,\; p(x') - q(x')\big)$。
+
+拒绝后从修正分布采出 $x$ 的联合概率为：
+\[
+  \sum_{x'} \max(0, q(x')\!-\!p(x')) \cdot \frac{\max(0, p(x)\!-\!q(x))}{\sum_{x''} \max(0, p(x'')\!-\!q(x''))} = \max\!\big(0,\; p(x) - q(x)\big)
+\]
+
+\textbf{合并两个 case}：
+\[
+  \min\!\big(q(x), p(x)\big) + \max\!\big(0,\; p(x) - q(x)\big) = p(x) \qquad \checkmark
+\]
+\end{example}
+
+\begin{solution}
+证明的关键在于 $\min(a, b) + \max(0, b - a) = b$ 对任意 $a, b \geq 0$ 成立：
+\begin{itemize}
+  \item 若 $a \geq b$：$\min(a,b) = b$，$\max(0, b-a) = 0$，和为 $b$。
+  \item 若 $a < b$：$\min(a,b) = a$，$\max(0, b-a) = b - a$，和为 $b$。
+\end{itemize}
+这正是统计学中经典的 \vocabterm{rejection sampling}{拒绝采样} 技巧在离散分布上的应用。
+\end{solution}
+
+\subsection{Speedup Analysis / \cn{加速比分析}}
+\label{ch6:subsec:spec-speedup}
+
+投机解码的加速效果取决于\textbf{接受率} $\alpha$——平均每个 draft token 被接受的概率。典型值为 0.7--0.9（draft 与 target 相关度越高越好）。
+
+\begin{theorem}{Expected Speedup / \cn{期望加速比}}{ch6:thm:spec-speedup}
+设 draft 模型生成 $K$ 个候选，接受率为 $\alpha$，draft 模型的成本为 target 模型的 $c$ 倍，则：
+\[
+  \text{speedup} \approx \frac{1 - \alpha^{K+1}}{(1 - \alpha)(1 + c \cdot K)}
+\]
+\end{theorem}
+
+\begin{remark}
+\textbf{Speculative decoding 永远至少生成 1 个 token}——即使所有 draft token 都被拒绝，我们也会从修正分布中采样一个 token（因为 target 模型的 logits 已经"免费"得到了）。同时，如果所有 $K$ 个 draft token 都被接受，我们还能额外从 target 的 logits 中采一个，因此一次推理最多输出 $K + 1$ 个 token。
+\end{remark}
+
+\begin{example}{LLaMA-3-70B + 1B Draft / \cn{实际加速案例}}{ch6:ex:spec-llama}
+使用 LLaMA-3-70B 作为 target，1B 参数的小模型作为 draft：
+\begin{itemize}
+  \item 接受率 $\alpha \approx 0.8$，$K = 5$，成本比 $c \approx 0.02$
+  \item $\text{speedup} \approx \frac{1 - 0.8^{6}}{(1 - 0.8)(1 + 0.02 \times 5)} = \frac{1 - 0.262}{0.2 \times 1.1} \approx \frac{0.738}{0.22} \approx 3.4\times$
+\end{itemize}
+实际工程中，考虑到 draft 模型加载开销和调度损耗，约为 \textbf{2.5$\times$} 加速（同硬件、同输出分布）。
+\end{example}
+
+\subsection{Variants / \cn{变体}}
+\label{ch6:subsec:spec-variants}
+
+\begin{center}
+\begin{tabular}{@{}l L{9cm}@{}}
+\toprule
+\tblhdr{方法} & \tblhdr{思路} \\
+\midrule
+\textbf{Medusa} & 不用独立 draft 模型，给 target 模型加 $K$ 个辅助``预测头'' \\
+\textbf{EAGLE} & Draft 阶段预测\textbf{特征}（倒数第二层隐状态）而非 token，更精确 \\
+\textbf{MTP}（DeepSeek V3） & 训练时让模型同时预测下 2 个 token，推理时直接并行验证 \\
+\textbf{Self-speculative} & 同模型的浅层输出作为 draft（剪枝版本），无需额外模型 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+
+% ============================================================
+\section{KV Cache / \cn{KV 缓存}}
+\label{ch6:sec:kv-cache}
+% ============================================================
+
+\vocabterm{KV Cache}{KV 缓存} 是自回归解码阶段最核心的优化机制。
+
+\subsection{Why Cache? / \cn{为什么需要缓存}}
+\label{ch6:subsec:kv-why}
+
+自回归生成第 $t$ 个 token 时，attention 需要\textbf{所有历史 token 的 Key 和 Value}：$K_{1:t-1}$，$V_{1:t-1}$。不缓存的话：
+\begin{itemize}
+  \item 每步都要重新计算前面所有 token 的 $K/V$——总成本为 $\sum_{t=1}^{T} O(t \cdot d_{\text{model}}) = O(T^2 \cdot d_{\text{model}})$；
+  \item 有了 KV cache，$K/V$ 只算一次就存起来；每步只需增量计算新 token 的 $K/V$。
+\end{itemize}
+
+\begin{keypoint}
+KV cache 将总解码成本从 $O(T^2 \cdot d_{\text{model}})$ 降到 $O(T \cdot d_{\text{model}})$——\textbf{降一个数量级}。
+\end{keypoint}
+
+% ── KV Cache 原理图 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, x=0.7cm, y=0.8cm,
+  token/.style={draw, minimum size=0.55cm, thick, font=\scriptsize},
+  cache/.style={draw, fill=lightblue, minimum size=0.55cm, thick, font=\scriptsize},
+  new/.style={draw, fill=bgaccent, minimum size=0.55cm, thick, font=\scriptsize, line width=1.5pt}]
+
+  % Title
+  \node[font=\small\bfseries, anchor=west] at (-1, 2.5) {\text{KV Cache 工作原理（生成第 $t$ 个 token）}};
+
+  % Cached K/V
+  \node[font=\scriptsize, color=textmuted] at (2.5, 1.6) {\text{已缓存的 K/V（不重新计算）}};
+  \foreach \i in {0,...,5} {
+    \node[cache] (k\i) at (\i, 1) {$K_{\the\numexpr\i+1}$};
+    \node[cache] (v\i) at (\i, 0) {$V_{\the\numexpr\i+1}$};
+  }
+
+  % New token
+  \node[new, fill=bgaccent] (kt) at (7, 1) {$K_t$};
+  \node[new, fill=bgaccent] (vt) at (7, 0) {$V_t$};
+  \node[font=\scriptsize, color=redprimary] at (7, 1.6) {\text{新计算}};
+
+  % Query
+  \node[new, fill=lightgreen] (qt) at (7, -1.2) {$Q_t$};
+  \node[font=\scriptsize, color=thmgreen] at (7, -1.85) {\text{仅 1 个 Q}};
+
+  % Attention arrow
+  \draw[-{Stealth[length=4pt]}, thick, color=redprimary, decorate,
+    decoration={brace, amplitude=5pt, mirror}]
+    (-0.3, -0.4) -- (7.3, -0.4)
+    node[midway, below=8pt, font=\scriptsize, color=redprimary] {$\text{Attention}(Q_t, K_{1:t}, V_{1:t})$};
+
+  % Labels
+  \node[left, font=\scriptsize, color=defblue] at (-0.5, 1) {K};
+  \node[left, font=\scriptsize, color=defblue] at (-0.5, 0) {V};
+\end{tikzpicture}
+\end{center}
+
+\subsection{KV Cache Memory Formula / \cn{KV 缓存显存公式}}
+\label{ch6:subsec:kv-formula}
+
+\begin{definition}{KV Cache Size / \cn{KV 缓存大小}}{ch6:def:kv-size}
+对于标准多头注意力（MHA），KV cache 的显存占用为：
+\[
+  \boxed{\text{KV cache (bytes)} = 2 \cdot L \cdot T \cdot d_{\text{model}} \cdot b}
+\]
+其中 $L$ 为层数，$T$ 为序列长度，$d_{\text{model}}$ 为隐藏维度，$b$ 为每个元素的字节数（bf16 时 $b = 2$），因子 2 来自 Key 和 Value 各一份。
+\end{definition}
+
+\begin{example}{LLaMA-3 70B KV Cache / \cn{KV 缓存实例计算}}{ch6:ex:kv-calc}
+LLaMA-3 70B 的参数：$L = 80$，$d_{\text{model}} = 8192$，使用 bf16（$b = 2$）。
+
+\textbf{4K context}（$T = 4096$）：
+\[
+  \text{KV cache} = 2 \times 80 \times 4096 \times 8192 \times 2 = 10.7 \text{ GB/seq}
+\]
+
+\textbf{128K context}（$T = 131072$）：
+\[
+  \text{KV cache} = 2 \times 80 \times 131072 \times 8192 \times 2 \approx 340 \text{ GB/seq}
+\]
+\end{example}
+
+\begin{warningbox}[KV Cache 的显存挑战]
+128K context 下，\textbf{单条请求}的 KV cache 就达到 340 GB，远超一张 H100（80 GB HBM）的容量。这就是为什么 GQA/MQA/MLA 等 KV 压缩方案至关重要。
+\end{warningbox}
+
+\subsection{KV Cache Implementation / \cn{KV 缓存实现}}
+\label{ch6:subsec:kv-impl}
+
+在实现中，KV cache 通常预分配为固定大小的张量，并在 self-attention 模块中维护：
+
+\begin{lstlisting}[language=Python, caption={KV Cache forward pass}]
+# Pre-allocate cache: (batch, num_heads, max_seq_len, head_dim)
+kv_cache = [
+    {'k': torch.zeros(batch, num_heads, max_seq_len, head_dim,
+                       device='cuda', dtype=torch.float16),
+     'v': torch.zeros(batch, num_heads, max_seq_len, head_dim,
+                       device='cuda', dtype=torch.float16)}
+    for _ in range(num_layers)
+]
+
+def forward_with_cache(model, new_token, kv_cache, position):
+    x = model.embed(new_token)  # (batch, 1, d_model)
+    for layer_idx, layer in enumerate(model.layers):
+        q, k, v = layer.qkv_proj(x).chunk(3, dim=-1)
+        # Update cache at current position
+        kv_cache[layer_idx]['k'][:, :, position, :] = k.squeeze(2)
+        kv_cache[layer_idx]['v'][:, :, position, :] = v.squeeze(2)
+        # Attend over all cached positions
+        k_full = kv_cache[layer_idx]['k'][:, :, :position+1, :]
+        v_full = kv_cache[layer_idx]['v'][:, :, :position+1, :]
+        x = attention(q, k_full, v_full)
+        x = layer.ffn(x)
+    return model.lm_head(x)
+\end{lstlisting}
+
+\subsection{Reducing KV Cache: GQA, MQA, and MLA / \cn{KV 缓存压缩：GQA、MQA 与 MLA}}
+\label{ch6:subsec:kv-reduce}
+
+回忆第 \ref{ch4:main} 章中介绍的注意力变体，它们对 KV cache 大小有直接影响：
+
+% ── KV 缓存压缩对比 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, x=1cm, y=0.7cm,
+  head/.style={draw, minimum width=0.45cm, minimum height=0.45cm, thick, font=\tiny}]
+
+  % Title
+  \node[font=\small\bfseries] at (5, 5.5) {\text{注意力变体的 KV Cache 对比}};
+
+  % --- MHA ---
+  \node[font=\scriptsize\bfseries, color=defblue] at (1.5, 4.5) {MHA};
+  \foreach \i in {0,...,7} {
+    \node[head, fill=lightblue] at ({0.5*\i}, 3.8) {};  % Q heads
+    \node[head, fill=bgaccent] at ({0.5*\i}, 3.1) {};   % K heads
+    \node[head, fill=lightgreen] at ({0.5*\i}, 2.4) {};  % V heads
+  }
+  \node[left, font=\tiny, color=textmuted] at (-0.3, 3.8) {Q};
+  \node[left, font=\tiny, color=textmuted] at (-0.3, 3.1) {K};
+  \node[left, font=\tiny, color=textmuted] at (-0.3, 2.4) {V};
+
+  % --- GQA ---
+  \node[font=\scriptsize\bfseries, color=defblue] at (6.5, 4.5) {GQA};
+  \foreach \i in {0,...,7} {
+    \node[head, fill=lightblue] at ({5+0.5*\i}, 3.8) {};  % Q heads
+  }
+  \foreach \i in {0,...,1} {
+    \node[head, fill=bgaccent, minimum width=1.7cm] at ({5.75+2*\i}, 3.1) {};  % K groups
+    \node[head, fill=lightgreen, minimum width=1.7cm] at ({5.75+2*\i}, 2.4) {}; % V groups
+  }
+
+  % --- MQA ---
+  \node[font=\scriptsize\bfseries, color=defblue] at (1.5, 1.3) {MQA};
+  \foreach \i in {0,...,7} {
+    \node[head, fill=lightblue] at ({0.5*\i}, 0.6) {};
+  }
+  \node[head, fill=bgaccent, minimum width=3.8cm] at (1.75, -0.1) {};
+  \node[head, fill=lightgreen, minimum width=3.8cm] at (1.75, -0.8) {};
+
+  % --- MLA ---
+  \node[font=\scriptsize\bfseries, color=defblue] at (6.5, 1.3) {MLA};
+  \foreach \i in {0,...,7} {
+    \node[head, fill=lightblue] at ({5+0.5*\i}, 0.6) {};
+  }
+  \node[head, fill=lightpurple, minimum width=2cm] at (6.5, -0.1) {};
+  \node[font=\tiny, color=vocabpurple] at (6.5, -0.1) {latent $c^{KV}$};
+  \draw[-{Stealth[length=3pt]}, thick, color=vocabpurple]
+    (6.5, -0.45) -- ++(0, -0.3) node[below, font=\tiny] {\text{投影回 K/V}};
+
+  % Cache size labels
+  \node[font=\scriptsize, color=redprimary] at (1.75, 1.9) {cache: $1\times$};
+  \node[font=\scriptsize, color=redprimary] at (6.75, 1.9) {cache: $N_h / G \times$ \text{小}};
+  \node[font=\scriptsize, color=redprimary] at (1.75, -1.4) {cache: $N_h \times$ \text{小}};
+  \node[font=\scriptsize, color=redprimary] at (6.5, -1.4) {cache: $10\times+$ \text{小}};
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\tblhdr{方案} & \tblhdr{KV cache 缩减} & \tblhdr{核心思路} & \tblhdr{代表模型} \\
+\midrule
+MHA（\text{标准}） & $1\times$ & \text{每个头独立的 K/V} & GPT-3, LLaMA 2 \\
+\textbf{GQA} & $N_h / G \times$ \text{小} & \text{多 Q 头分组共享 K/V} & LLaMA 3, Mistral \\
+MQA & $N_h \times$ \text{小} & \text{所有 Q 头共享 1 组 K/V} & PaLM, Falcon \\
+\textbf{MLA} & $10\times+$ \text{小} & \text{投到低维 latent 再展开} & DeepSeek V2/V3 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{definition}{Multi-Head Latent Attention / \cn{多头潜变量注意力}}{ch6:def:mla}
+\vocabterm{MLA}{多头潜变量注意力}（DeepSeek V2 提出）将 K 和 V 投影到一个低维潜向量 $c^{KV} \in \R^{d_c}$（$d_c \ll d_{\text{model}}$），KV cache 中只存储 $c^{KV}$，推理时再``展开''为完整的 K/V。
+
+\textbf{核心区别}：GQA/MQA 是在头之间共享 KV（减少头数），而 MLA 是\textbf{压缩每个头的 KV 维度}——保留了每个头独立的表示能力，同时大幅降低缓存需求。
+\end{definition}
+
+\begin{remark}
+MLA 与标准 RoPE 不直接兼容，需要特殊设计。此外，MLA 在推理时需要额外的投影计算（从 latent 恢复为 K/V），这是用少量计算换取大量内存节省的典型权衡。
+\end{remark}
+
+% ── TikZ 图：MLA 压缩路径对比 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    block/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1, fill opacity=0.15, text opacity=1, minimum width=1.8cm, minimum height=0.7cm, font=\scriptsize\bfseries, text=textmain, align=center},
+    block/.default=defblue,
+    arr/.style={-Stealth, thick, draw=textmuted!60},
+    lbl/.style={font=\tiny, color=textmuted},
+    cache/.style={rectangle, rounded corners=3pt, draw=redprimary, fill=bgaccent, minimum height=0.6cm, font=\scriptsize, text=redprimary, align=center},
+]
+
+% --- Standard MHA (left) ---
+\node[font=\small\bfseries, color=defblue] at (0, 3.2) {Standard MHA};
+
+\node[block=defblue] (h1) at (0, 2.4) {$h_t \in \R^d$};
+\node[block=thmgreen, minimum width=1.2cm] (k1) at (-1.2, 1.2) {$W_K$};
+\node[block=thmgreen, minimum width=1.2cm] (v1) at (1.2, 1.2) {$W_V$};
+\node[cache, minimum width=1.2cm] (kc1) at (-1.2, 0) {$K \in \R^{d}$};
+\node[cache, minimum width=1.2cm] (vc1) at (1.2, 0) {$V \in \R^{d}$};
+
+\draw[arr] (h1) -- (k1);
+\draw[arr] (h1) -- (v1);
+\draw[arr] (k1) -- (kc1);
+\draw[arr] (v1) -- (vc1);
+
+\node[lbl] at (0, -0.7) {Cache: $2d$ per token};
+
+% --- MLA (right) ---
+\node[font=\small\bfseries, color=vocabpurple] at (6.5, 3.2) {MLA (DeepSeek V2)};
+
+\node[block=defblue] (h2) at (6.5, 2.4) {$h_t \in \R^d$};
+\node[block=vocabpurple, minimum width=1.6cm] (down) at (6.5, 1.2) {$W^{DKV}$};
+\node[lbl, right=2pt of down] {compress};
+\node[cache, minimum width=2cm] (lat) at (6.5, 0) {$c_t^{KV} \in \R^{d_c}$};
+\node[block=thmgreen, minimum width=1.2cm] (uk) at (5.0, -1.2) {$W^{UK}$};
+\node[block=thmgreen, minimum width=1.2cm] (uv) at (8.0, -1.2) {$W^{UV}$};
+\node[block=exorange, minimum width=1.2cm] (kout) at (5.0, -2.3) {$K$};
+\node[block=exorange, minimum width=1.2cm] (vout) at (8.0, -2.3) {$V$};
+
+\draw[arr] (h2) -- (down);
+\draw[arr] (down) -- (lat);
+\draw[arr, dashed] (lat) -- (uk) node[midway, left, lbl] {decode};
+\draw[arr, dashed] (lat) -- (uv) node[midway, right, lbl] {decode};
+\draw[arr, dashed] (uk) -- (kout);
+\draw[arr, dashed] (uv) -- (vout);
+
+\node[lbl] at (6.5, -3.0) {Cache: $d_c \ll 2d$ per token};
+
+% --- Comparison arrow ---
+\draw[very thick, color=redprimary, -{Stealth}] (2.8, 0) -- (4.2, 0) node[midway, above, font=\scriptsize\bfseries, color=redprimary] {$10\times$+};
+\node[font=\tiny, color=redprimary] at (3.5, -0.3) {cache 压缩};
+
+% --- Annotations ---
+\node[font=\tiny, color=thmgreen, align=center] at (-1.2, -1.3) {每 token 存\\完整 K, V};
+\node[font=\tiny, color=vocabpurple, align=center] at (6.5, 0.55) {仅存低维 latent};
+
+\end{tikzpicture}
+\caption{MLA 与标准 MHA 的 KV 缓存对比。标准 MHA 直接存储完整的 $K, V$（维度 $2d$）；MLA 先压缩到低维潜向量 $c^{KV}$（维度 $d_c \ll d$），推理时再展开恢复。}
+\label{fig:ch6:mla-vs-mha}
+\end{figure}
+
+\subsection{PagedAttention / \cn{分页注意力}}
+\label{ch6:subsec:paged-attn}
+
+即使使用 continuous batching，传统做法按 \texttt{max\_seq\_len} 预分配 KV cache，短请求的内存大量闲置。
+
+\begin{definition}{PagedAttention / \cn{分页注意力}}{ch6:def:paged-attn}
+\vocabterm{PagedAttention}{分页注意力}（Kwon et al., SOSP 2023）将 KV cache 切成固定大小的 \textbf{page}（如每页 16 个 token），每个 page 在显存中\textbf{不连续存放}，通过 block table（查找表）串联——完全类比操作系统的\textbf{虚拟内存分页}。
+\end{definition}
+
+\textbf{效果}：
+\begin{itemize}
+  \item 内存碎片从 60--80\% 降到 $< 4\%$；
+  \item 并发请求数提升 2--4$\times$；
+  \item \textbf{副产品}——\vocabterm{Prefix Caching}{前缀缓存}：不同请求共享 system prompt 时，可以\textbf{复用}那部分 KV cache 页，大幅节省算力。
+\end{itemize}
+
+\subsection{Local Attention for Bounded Cache / \cn{局部注意力与有界缓存}}
+\label{ch6:subsec:local-attn}
+
+标准注意力的 KV cache 随序列长度线性增长。使用 \vocabterm{local attention}{局部注意力}（如滑动窗口），一旦某个 token 滑出窗口范围，其 KV 就可以\textbf{丢弃}——KV cache 大小变为常数，与序列长度无关。
+
+
+% ============================================================
+\section{Sampling Strategies / \cn{采样策略}}
+\label{ch6:sec:sampling}
+% ============================================================
+
+模型输出的是 logits 向量 $z \in \R^{V}$，从中采样下一个 token 的方式直接影响生成质量。
+
+\subsection{Temperature Scaling / \cn{温度缩放}}
+\label{ch6:subsec:temperature}
+
+\begin{definition}{Temperature / \cn{温度}}{ch6:def:temperature}
+\vocabterm{Temperature}{温度} $\tau > 0$ 对 logits 进行缩放后再 softmax：
+\[
+  p_i = \frac{\exp(z_i / \tau)}{\sum_j \exp(z_j / \tau)}
+\]
+\begin{itemize}
+  \item $\tau < 1$：分布变\textbf{尖锐}（更 deterministic），高概率 token 更突出
+  \item $\tau = 1$：原始分布
+  \item $\tau > 1$：分布变\textbf{平坦}（更随机），低概率 token 有更多机会
+  \item $\tau \to 0$：退化为 greedy decoding（argmax）
+\end{itemize}
+\end{definition}
+
+\subsection{Top-$k$ Sampling / \cn{Top-$k$ 采样}}
+\label{ch6:subsec:topk}
+
+\begin{definition}{Top-$k$ Sampling / \cn{Top-$k$ 采样}}{ch6:def:topk}
+\vocabterm{Top-$k$ Sampling}{Top-$k$ 采样}：只保留概率最高的 $k$ 个 token，其余 token 的概率设为 0（logit 设为 $-\infty$），然后在这 $k$ 个 token 中重新归一化并采样。
+\end{definition}
+
+\subsection{Top-$p$ (Nucleus) Sampling / \cn{Top-$p$ 核采样}}
+\label{ch6:subsec:topp}
+
+\begin{definition}{Nucleus Sampling / \cn{核采样}}{ch6:def:topp}
+\vocabterm{Top-$p$ Sampling}{核采样}（Holtzman et al., 2020）：将 token 按概率从高到低排序，保留累积概率刚好超过 $p$ 的最小集合 $\mathcal{V}_p$：
+\[
+  \mathcal{V}_p = \min \left\{ \mathcal{S} \subseteq V \;\middle|\; \sum_{x \in \mathcal{S}} P(x) \geq p \right\}
+\]
+然后在 $\mathcal{V}_p$ 中重新归一化并采样。
+\end{definition}
+
+% ── Top-p 采样截断图 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, x=0.9cm, y=5cm]
+  % Axes
+  \draw[-{Stealth[length=5pt]}, thick] (-0.5, 0) -- (11, 0)
+    node[right, font=\scriptsize] {\text{Token（按概率降序）}};
+  \draw[-{Stealth[length=5pt]}, thick] (0, -0.02) -- (0, 0.52)
+    node[above, font=\scriptsize] {$P(\text{token})$};
+
+  % Bars - probabilities (descending, sum to ~1)
+  \foreach \i/\h/\col in {
+    0/0.35/thmgreen, 1/0.20/thmgreen, 2/0.15/thmgreen,
+    3/0.10/thmgreen, 4/0.07/exorange,
+    5/0.04/textmuted, 6/0.03/textmuted, 7/0.02/textmuted,
+    8/0.02/textmuted, 9/0.01/textmuted, 10/0.01/textmuted} {
+    \fill[\col!50] (\i-0.35, 0) rectangle (\i+0.35, \h);
+    \draw[\col, thick] (\i-0.35, 0) rectangle (\i+0.35, \h);
+  }
+
+  % Cumulative probability line
+  \draw[redprimary, thick, dashed] (-0.5, 0.45) -- (11, 0.45);
+  \node[left, font=\scriptsize, color=redprimary] at (-0.5, 0.45) {$p = 0.9$};
+
+  % Cumulative values
+  \node[below, font=\tiny, color=textmuted] at (0, -0.01) {0.35};
+  \node[below, font=\tiny, color=textmuted] at (1, -0.01) {0.55};
+  \node[below, font=\tiny, color=textmuted] at (2, -0.01) {0.70};
+  \node[below, font=\tiny, color=textmuted] at (3, -0.01) {0.80};
+  \node[below, font=\tiny, color=textmuted] at (4, -0.01) {0.87};
+
+  % Cutoff annotation
+  \draw[redprimary, thick, dotted] (4.5, -0.04) -- (4.5, 0.5);
+  \node[above, font=\scriptsize, color=redprimary, align=center] at (4.5, 0.47)
+    {\text{截断线}\\$\sum P \geq 0.9$};
+
+  % Labels
+  \node[font=\scriptsize, color=thmgreen] at (1.5, 0.43) {\text{保留}};
+  \draw[-{Stealth[length=3pt]}, color=thmgreen] (1.5, 0.41) -- (1.5, 0.37);
+  \node[font=\scriptsize, color=textmuted] at (7.5, 0.1) {\text{丢弃}};
+\end{tikzpicture}
+\end{center}
+
+\begin{warningbox}[Top-$k$ vs Top-$p$ 的选择]
+Top-$k$ 的问题在于 $k$ 是固定的：在分布非常尖锐时，$k$ 个 token 可能包含很多低概率噪声；在分布平坦时，$k$ 个 token 可能遗漏有意义的选项。Top-$p$ 通过\textbf{动态调整候选集大小}解决了这个问题——分布尖锐时少保留几个，平坦时多保留几个。
+\end{warningbox}
+
+\subsection{Complete Sampling Code / \cn{完整采样代码}}
+\label{ch6:subsec:sampling-code}
+
+以下是一个综合使用 temperature、top-$k$、top-$p$ 的采样函数实现：
+
+\begin{lstlisting}[language=Python, caption={Combined sampling with temperature, top-$k$, and top-$p$}]
+def sample(logits, temperature=1.0, top_k=None, top_p=None):
+    logits = logits / temperature
+
+    if top_k is not None:
+        values, indices = torch.topk(logits, top_k)
+        logits = torch.full_like(logits, float('-inf'))
+        logits.scatter_(-1, indices, values)
+
+    if top_p is not None:
+        sorted_logits, sorted_indices = torch.sort(
+            logits, descending=True)
+        cumulative_probs = torch.cumsum(
+            F.softmax(sorted_logits, dim=-1), dim=-1)
+        # Remove tokens with cumulative prob above threshold
+        sorted_mask = cumulative_probs > top_p
+        sorted_mask[..., 1:] = sorted_mask[..., :-1].clone()
+        sorted_mask[..., 0] = False
+        indices_to_remove = sorted_mask.scatter(
+            -1, sorted_indices, sorted_mask)
+        logits = logits.masked_fill(indices_to_remove, float('-inf'))
+
+    probs = F.softmax(logits, dim=-1)
+    return torch.multinomial(probs, num_samples=1)
+\end{lstlisting}
+
+\begin{remark}
+注意执行顺序：先 temperature 缩放 $\to$ 再 top-$k$ 截断 $\to$ 最后 top-$p$ 截断。top-$p$ 中的 \texttt{sorted\_mask} 需要右移一位（\texttt{sorted\_mask[..., 1:] = sorted\_mask[..., :-1].clone()}），因为刚好跨过阈值的那个 token 应当被\textbf{保留}。
+\end{remark}
+
+
+% ============================================================
+\section{Flash Attention / \cn{闪存注意力}}
+\label{ch6:sec:flash-attn}
+% ============================================================
+
+\vocabterm{Flash Attention}{闪存注意力}（Dao et al., 2022）是一种 \textbf{IO 感知}的精确注意力算法。它通过 tiling 技巧避免将 $N \times N$ 注意力矩阵写入 HBM，从而将显存从 $O(N^2)$ 降到 $O(N)$，同时因减少内存搬运而\textbf{更快}。
+
+\subsection{Standard Attention: The Memory Problem / \cn{标准注意力的内存问题}}
+\label{ch6:subsec:standard-attn}
+
+标准注意力的实现需要在 HBM 中\textbf{物化}（materialize）整个 $N \times N$ 的注意力权重矩阵：
+
+\begin{lstlisting}[language=Python, caption={Standard attention implementation}]
+def standard_attention(q, k, v):
+    # q, k, v: (batch, num_heads, seq_len, head_dim)
+    scale = math.sqrt(q.size(-1))
+    # Materialize full N x N attention matrix
+    attn_weights = torch.matmul(q, k.transpose(-2, -1)) / scale
+    attn_weights = F.softmax(attn_weights, dim=-1)
+    output = torch.matmul(attn_weights, v)
+    return output
+\end{lstlisting}
+
+\begin{example}{Attention Matrix Memory / \cn{注意力矩阵的内存消耗}}{ch6:ex:attn-memory}
+以 \texttt{seq\_len} = 8192、32 个头、FP16 为例：
+\[
+  \text{attn\_weights 大小} = 8192^2 \times 32 \times 2 \text{ bytes} \approx 4 \text{ GB}
+\]
+这仅仅是\textbf{一个 batch 样本}的注意力矩阵所需的显存。
+\end{example}
+
+标准注意力之所以慢，不是因为计算量大，而是因为 $N \times N$ 矩阵需要在 HBM 中被\textbf{写入、读回（softmax）、再写入、再读回（乘以 $V$）}——大量的内存搬运成为瓶颈。
+
+\subsection{Flash Attention: Tiling in SRAM / \cn{Flash Attention：SRAM 中的分块计算}}
+\label{ch6:subsec:flash-core}
+
+\begin{definition}{Flash Attention / \cn{闪存注意力}}{ch6:def:flash-attn}
+\vocabterm{Flash Attention}{闪存注意力} 通过分块（tiling）计算注意力：将 $Q$、$K$、$V$ 切成小块，在 GPU 的 \textbf{SRAM}（片上高速缓存）中完成所有中间计算（$QK^\top$、softmax、$\times V$），\textbf{只将最终输出写回 HBM}。
+\end{definition}
+
+% ── Flash Attention Tiling 图 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, x=0.12cm, y=0.12cm]
+  % Title
+  \node[font=\small\bfseries] at (40, 55) {\text{Flash Attention Tiling 示意}};
+
+  % Q matrix (tall, thin)
+  \draw[defblue, thick, fill=lightblue!30] (0, 0) rectangle (10, 48);
+  \node[font=\scriptsize, color=defblue, rotate=90] at (5, 24) {$Q$};
+
+  % K^T matrix (thin, wide)
+  \draw[thmgreen, thick, fill=lightgreen!30] (15, 48) rectangle (63, 58);
+  \node[font=\scriptsize, color=thmgreen] at (39, 53) {$K^\top$};
+
+  % Attention matrix (large)
+  \draw[textmuted, thick, fill=bgcard] (15, 0) rectangle (63, 48);
+  \node[font=\scriptsize, color=textmuted] at (39, 24) {$S = QK^\top / \sqrt{d}$};
+
+  % Highlight one tile
+  \fill[redprimary!20] (15, 32) rectangle (27, 48);
+  \draw[redprimary, very thick] (15, 32) rectangle (27, 48);
+  \node[font=\tiny, color=redprimary] at (21, 40) {\text{tile}};
+
+  % Q block
+  \fill[defblue!40] (0, 32) rectangle (10, 48);
+  \draw[defblue, very thick] (0, 32) rectangle (10, 48);
+  \node[font=\tiny, color=white] at (5, 40) {$Q_i$};
+
+  % K block
+  \fill[thmgreen!40] (15, 48) rectangle (27, 58);
+  \draw[thmgreen, very thick] (15, 48) rectangle (27, 58);
+  \node[font=\tiny, color=white] at (21, 53) {$K_j^\top$};
+
+  % SRAM box
+  \node[draw, rounded corners=4pt, fill=bgaccent, thick,
+        text width=3.5cm, align=center, font=\scriptsize] (sram) at (80, 40)
+    {\textbf{SRAM}（\text{片上缓存}）\\[0.2em]
+     $Q_i \cdot K_j^\top \to S_{ij}$\\
+     $\text{softmax}(S_{ij})$\\
+     $P_{ij} \cdot V_j$\\[0.2em]
+     \textcolor{thmgreen}{\text{全部在 SRAM 完成}}};
+
+  % HBM box
+  \node[draw, rounded corners=4pt, fill=lightblue, thick,
+        text width=3cm, align=center, font=\scriptsize] (hbm) at (80, 10)
+    {\textbf{HBM}\\[0.2em]
+     \text{只写最终输出 $O$}\\
+     \textcolor{redprimary}{\text{不存 $N \times N$ 矩阵}}};
+
+  % Arrows
+  \draw[-{Stealth[length=4pt]}, thick, color=defblue]
+    (10, 40) -- (sram.west |- {0,40}) node[above, midway, font=\tiny] {\text{load}};
+  \draw[-{Stealth[length=4pt]}, thick, color=thmgreen]
+    (21, 48) |- (sram.north) node[right, near end, font=\tiny] {};
+  \draw[-{Stealth[length=4pt]}, thick, color=redprimary]
+    (sram.south) -- (hbm.north) node[right, midway, font=\tiny] {\text{write $O$ only}};
+\end{tikzpicture}
+\end{center}
+
+Flash Attention 的具体步骤：
+\begin{enumerate}
+  \item 加载一块 $Q$（如 $m = 64$ 行）到 SRAM；
+  \item 加载一块 $K$ 和 $V$（如 64 列）到 SRAM；
+  \item 在 SRAM 中计算该 tile 的注意力分数、softmax、乘以 $V$——全部在片上完成；
+  \item 只将最终输出写回 HBM；
+  \item 对所有 tile 重复。
+\end{enumerate}
+
+由于每个 (batch, head) 组合完全独立，可以有 $\text{batch} \times \text{num\_heads}$ 个并行 worker 分别处理各自的 $m \times \text{head\_dim}$ 块。
+
+\begin{keypoint}
+Flash Attention 是一种\textbf{精确算法}（exact method），\textbf{不是近似}。它的输出与标准注意力\textbf{数值上完全一致}。加速来自减少 HBM $\leftrightarrow$ SRAM 之间的数据搬运。
+\end{keypoint}
+
+\subsection{Online Softmax: The Key Trick / \cn{在线 Softmax：关键技巧}}
+\label{ch6:subsec:online-softmax}
+
+分块计算注意力的难点在于 softmax 需要知道\textbf{整行的最大值}才能数值稳定地计算。Flash Attention 使用 \vocabterm{Online Softmax}{在线 Softmax} 解决这个问题：
+
+\begin{theorem}{Online Softmax / \cn{在线 Softmax}}{ch6:thm:online-softmax}
+处理第 $j$ 块后，维护两个运行统计量：
+\begin{align}
+  m^{(j)} &= \max\!\big(m^{(j-1)},\; \max(S_{ij})\big) \label{ch6:eq:online-max} \\
+  \ell^{(j)} &= e^{m^{(j-1)} - m^{(j)}} \cdot \ell^{(j-1)} + \sum_k e^{S_{ij,k} - m^{(j)}} \label{ch6:eq:online-ell}
+\end{align}
+其中 $m^{(j)}$ 是到目前为止的全局最大值，$\ell^{(j)}$ 是重新调整后的指数和。
+
+每处理一个新的 $K$ 块时，需要用 $e^{m^{(j-1)} - m^{(j)}}$ 因子\textbf{修正}之前所有块的贡献。最终输出为：
+\[
+  O_i = \frac{1}{\ell^{(J)}} \sum_{j=1}^{J} e^{m^{(j)} - m^{(J)}} \cdot \tilde{P}_{ij} V_j
+\]
+\end{theorem}
+
+\subsection{Memory Comparison / \cn{内存对比}}
+\label{ch6:subsec:flash-memory}
+
+% ── 标准 vs Flash 内存对比 TikZ ──
+\begin{center}
+\begin{tikzpicture}[font=\small, x=1cm, y=0.6cm]
+  % Title
+  \node[font=\small\bfseries] at (4.5, 6) {\text{标准注意力 vs.\ Flash Attention 的 HBM 使用对比}};
+
+  % Standard Attention bars
+  \node[font=\scriptsize\bfseries, color=defblue] at (2, 5) {\text{标准注意力}};
+
+  % Q,K,V storage
+  \fill[defblue!40] (0.5, 3.5) rectangle (3.5, 4.3);
+  \draw[defblue, thick] (0.5, 3.5) rectangle (3.5, 4.3);
+  \node[font=\scriptsize] at (2, 3.9) {$Q, K, V$: $O(N \cdot d)$};
+
+  % Attention matrix
+  \fill[redprimary!30] (0.5, 2.2) rectangle (3.5, 3.3);
+  \draw[redprimary, thick] (0.5, 2.2) rectangle (3.5, 3.3);
+  \node[font=\scriptsize, color=redprimary] at (2, 2.75) {\textbf{attn\_weights}: $O(N^2)$};
+
+  % Output
+  \fill[thmgreen!30] (0.5, 1.2) rectangle (3.5, 2.0);
+  \draw[thmgreen, thick] (0.5, 1.2) rectangle (3.5, 2.0);
+  \node[font=\scriptsize] at (2, 1.6) {$O$: $O(N \cdot d)$};
+
+  % Total
+  \node[font=\scriptsize\bfseries, color=redprimary] at (2, 0.5) {\text{总计}: $O(N^2)$};
+
+  % Flash Attention bars
+  \node[font=\scriptsize\bfseries, color=thmgreen] at (7, 5) {\text{Flash Attention}};
+
+  % Q,K,V storage
+  \fill[defblue!40] (5.5, 3.5) rectangle (8.5, 4.3);
+  \draw[defblue, thick] (5.5, 3.5) rectangle (8.5, 4.3);
+  \node[font=\scriptsize] at (7, 3.9) {$Q, K, V$: $O(N \cdot d)$};
+
+  % No attention matrix - just stats
+  \fill[accentgold!30] (5.5, 2.7) rectangle (8.5, 3.3);
+  \draw[accentgold, thick] (5.5, 2.7) rectangle (8.5, 3.3);
+  \node[font=\scriptsize, color=accentgold] at (7, 3.0) {$m, \ell$: $O(N)$};
+
+  % Output
+  \fill[thmgreen!30] (5.5, 1.8) rectangle (8.5, 2.5);
+  \draw[thmgreen, thick] (5.5, 1.8) rectangle (8.5, 2.5);
+  \node[font=\scriptsize] at (7, 2.15) {$O$: $O(N \cdot d)$};
+
+  % Total
+  \node[font=\scriptsize\bfseries, color=thmgreen] at (7, 0.5) {\text{总计}: $O(N)$};
+
+  % Big X on standard attention matrix
+  \draw[redprimary, very thick, opacity=0.4]
+    (0.5, 2.2) -- (3.5, 3.3)  (0.5, 3.3) -- (3.5, 2.2);
+
+  % Comparison arrow
+  \draw[-{Stealth[length=5pt]}, very thick, color=redprimary]
+    (4, 2.75) -- (5.3, 2.75) node[above, midway, font=\tiny, color=redprimary] {\text{消除}};
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+ & \tblhdr{标准注意力} & \tblhdr{Flash Attention} \\
+\midrule
+\text{HBM 中间存储} & $O(N^2)$（\text{注意力矩阵}） & $O(N)$（\text{仅统计量 $m, \ell$}） \\
+\text{HBM 读写次数} & $\Theta(Nd + N^2)$ & $O(N^2 d^2 / M)$ \\
+\text{实际速度} & \text{baseline} & 2--4$\times$ \text{更快} \\
+\text{精确度} & \text{精确} & \text{精确（完全一致）} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Using Flash Attention in Practice / \cn{实际使用 Flash Attention}}
+\label{ch6:subsec:flash-usage}
+
+在 PyTorch 中，Flash Attention 可通过 \texttt{F.scaled\_dot\_product\_attention} 自动调用：
+
+\begin{lstlisting}[language=Python, caption={Flash Attention via PyTorch}]
+def flash_attention(q, k, v):
+    # Same shapes: (batch, num_heads, seq_len, head_dim)
+    # PyTorch automatically picks the best backend
+    # (Flash Attention, memory-efficient, or math)
+    output = F.scaled_dot_product_attention(
+        q, k, v, is_causal=True)
+    return output
+\end{lstlisting}
+
+\begin{remark}
+\texttt{is\_causal=True} 标志会在 kernel 内部高效地融合因果掩码，无需物化一个 $N \times N$ 的 mask 矩阵。在 HuggingFace 中，也可通过 \texttt{attn\_implementation="flash\_attention\_2"} 参数在 \texttt{from\_pretrained()} 时启用。
+\end{remark}
+
+
+% ============================================================
+\section{Inference Systems Overview / \cn{推理服务系统全景}}
+\label{ch6:sec:systems}
+% ============================================================
+
+将本章的优化技术整合在一起，现代 LLM 推理系统的典型架构如下：
+
+\begin{center}
+\begin{tabular}{@{}l L{4cm} L{5cm}@{}}
+\toprule
+\tblhdr{系统} & \tblhdr{核心特色} & \tblhdr{适用场景} \\
+\midrule
+\textbf{vLLM} & PagedAttention + continuous batching + prefix caching & \text{开源首选，易部署} \\
+\textbf{SGLang} & RadixAttention（prefix tree）+ structured generation & \text{复杂 prompt 加速} \\
+\textbf{TensorRT-LLM} & NVIDIA 官方，INT8/FP8 原生支持 & \text{生产级最快} \\
+\textbf{LMDeploy} & W4A16、TurboMind kernel & \text{中文社区活跃} \\
+\textbf{HuggingFace TGI} & 简单、集成度高 & HF \text{生态用户} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{templatebox}[推理优化 Checklist]
+部署 LLM 推理服务时的优化顺序：
+\begin{enumerate}
+  \item \textbf{Flash Attention}：几乎免费的加速，直接开启；
+  \item \textbf{KV cache + GQA/MQA}：选择合适的注意力变体减少缓存；
+  \item \textbf{Continuous batching}：使用 vLLM 或类似框架，吞吐 2--5$\times$；
+  \item \textbf{PagedAttention}：进一步减少内存碎片和浪费；
+  \item \textbf{Speculative decoding}：无损加速 2--4$\times$（需要合适的 draft 模型）；
+  \item \textbf{量化}（INT4/FP8）：进一步压缩模型体积和提高吞吐。
+\end{enumerate}
+\end{templatebox}
+
+
+% ============================================================
+\section{Exercises / \cn{练习}}
+\label{ch6:sec:exercises}
+% ============================================================
+
+\begin{exercise}{KV Cache Memory Calculation / \cn{KV 缓存显存计算}}{ch6:exer:kv-calc}
+Mistral-7B 使用 GQA（$N_q = 32$ 个 Q 头，$N_{kv} = 8$ 个 KV 头），$L = 32$ 层，$d_{\text{head}} = 128$。在 bf16 下，计算以下情况的 KV cache 大小：
+\begin{enumerate}
+  \item 单条序列，context 长度 $T = 4096$；
+  \item 如果改为 MQA（$N_{kv} = 1$），KV cache 缩小多少倍？
+  \item 如果改为标准 MHA（$N_{kv} = 32$），KV cache 增大多少倍？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+GQA 下 KV cache 公式为 $2 \cdot L \cdot T \cdot N_{kv} \cdot d_{\text{head}} \cdot b$（其中 $b = 2$ for bf16）。
+
+\textbf{(1)} $2 \times 32 \times 4096 \times 8 \times 128 \times 2 = 536{,}870{,}912$ bytes $= 512$ MB。
+
+\textbf{(2)} MQA：$N_{kv} = 1$，KV cache $= 2 \times 32 \times 4096 \times 1 \times 128 \times 2 = 64$ MB，缩小 $8\times$。
+
+\textbf{(3)} MHA：$N_{kv} = 32$，KV cache $= 2 \times 32 \times 4096 \times 32 \times 128 \times 2 = 2{,}048$ MB $= 2$ GB，增大 $4\times$。
+\end{solution}
+
+\begin{exercise}{Speculative Decoding Acceptance Probability / \cn{投机解码接受概率}}{ch6:exer:spec-accept}
+假设词表大小 $|V| = 3$，target 分布为 $p = (0.5, 0.3, 0.2)$，draft 分布为 $q = (0.4, 0.4, 0.2)$。
+\begin{enumerate}
+  \item 计算每个 token 的接受概率 $\min(1, p(x)/q(x))$；
+  \item 计算总接受率 $\sum_x q(x) \min(1, p(x)/q(x))$；
+  \item 写出修正分布 $\tilde{p}(x) \propto \max(0, p(x) - q(x))$；
+  \item 验证最终生成每个 token 的概率等于 $p(x)$。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{(1)} 接受概率：
+\begin{itemize}
+  \item $x_1$：$\min(1, 0.5/0.4) = \min(1, 1.25) = 1$
+  \item $x_2$：$\min(1, 0.3/0.4) = \min(1, 0.75) = 0.75$
+  \item $x_3$：$\min(1, 0.2/0.2) = \min(1, 1.0) = 1$
+\end{itemize}
+
+\textbf{(2)} 总接受率：$0.4 \times 1 + 0.4 \times 0.75 + 0.2 \times 1 = 0.4 + 0.3 + 0.2 = 0.9$。
+
+\textbf{(3)} 修正分布的未归一化权重：
+\begin{itemize}
+  \item $\max(0, 0.5 - 0.4) = 0.1$
+  \item $\max(0, 0.3 - 0.4) = 0$
+  \item $\max(0, 0.2 - 0.2) = 0$
+\end{itemize}
+总和 $= 0.1$，故 $\tilde{p} = (1, 0, 0)$——拒绝后一定选 $x_1$。
+
+\textbf{(4)} 验证：
+\begin{itemize}
+  \item $P(x_1) = \min(0.4, 0.5) + \max(0, 0.5 - 0.4) = 0.4 + 0.1 = 0.5 = p(x_1)$ \checkmark
+  \item $P(x_2) = \min(0.4, 0.3) + \max(0, 0.3 - 0.4) = 0.3 + 0 = 0.3 = p(x_2)$ \checkmark
+  \item $P(x_3) = \min(0.2, 0.2) + \max(0, 0.2 - 0.2) = 0.2 + 0 = 0.2 = p(x_3)$ \checkmark
+\end{itemize}
+\end{solution}
+
+\begin{exercise}{Flash Attention Memory Savings / \cn{Flash Attention 显存节省}}{ch6:exer:flash-mem}
+一个模型有 32 个注意力头，序列长度 $N = 16384$，head dimension $d = 128$，使用 FP16。
+\begin{enumerate}
+  \item 计算标准注意力中 $N \times N$ 注意力矩阵的显存（所有头的总和）；
+  \item Flash Attention 需要额外存储的中间统计量（$m$ 和 $\ell$）的显存是多少？
+  \item 显存节省比例是多少？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{(1)} $N^2 \times H_{\text{heads}} \times 2$ bytes $= 16384^2 \times 32 \times 2 = 17{,}179{,}869{,}184$ bytes $\approx 16$ GB。
+
+\textbf{(2)} $m$ 和 $\ell$ 各为 $N \times H_{\text{heads}}$ 个标量：$2 \times 16384 \times 32 \times 2 = 2{,}097{,}152$ bytes $= 2$ MB。
+
+\textbf{(3)} 节省比例 $= 1 - \frac{2 \text{ MB}}{16{,}384 \text{ MB}} \approx 99.99\%$。Flash Attention 将注意力计算的中间显存从 16 GB 降到 2 MB。
+\end{solution}
+
+\begin{exercise}{Roofline Analysis / \cn{屋脊线分析}}{ch6:exer:roofline}
+H100 的 bf16 峰值算力为 989 TF/s，HBM 带宽为 3.35 TB/s。
+\begin{enumerate}
+  \item 计算拐点算术强度 $\text{AI}^*$；
+  \item 一个 decode step 的矩阵乘为 $[1 \times 4096] \times [4096 \times 4096]$，FLOPs $\approx 2 \times 4096^2 = 33.6$ MFLOPs，需读取 $4096^2 \times 2 = 33.6$ MB 权重。计算其 AI 和理论性能；
+  \item 如果 batch size 增大到 256，AI 如何变化？是否跨过拐点？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{(1)} $\text{AI}^* = 989 \times 10^{12} / (3.35 \times 10^{12}) \approx 295$。
+
+\textbf{(2)} AI $= 33.6 \times 10^{6} / (33.6 \times 10^{6}) = 1$ FLOP/byte。理论性能 $= 1 \times 3.35$ TF/s $= 3.35$ TF/s，仅为峰值的 0.34\%。
+
+\textbf{(3)} Batch size 256 时，FLOPs 增大 256$\times$（$[256 \times 4096] \times [4096 \times 4096]$），但权重只读一次（$33.6$ MB 不变），故 AI $= 256 \times 1 = 256$。仍未跨过拐点（$256 < 295$），但已接近，GPU 利用率约 $256/295 \approx 87\%$。
+\end{solution}
+
+
+% ============================================================
+\section{Chapter Summary / \cn{本章小结}}
+\label{ch6:sec:summary}
+% ============================================================
+
+\begin{examtip}[带走 7 件事]
+\begin{enumerate}
+  \item Prefill 是 compute-bound、decode 是 memory-bound——\textbf{推理优化的战场在 decode}。
+  \item KV cache 显存 $= 2 L T d_{\text{model}} \cdot b$——长 context 下的主要开销；GQA/MQA/MLA 是压缩利器。
+  \item \textbf{Continuous batching} 让完成的请求立即退出、新请求立即加入，吞吐提升 2--5$\times$。
+  \item \textbf{PagedAttention} 类比 OS 虚拟内存，将 KV cache 碎片从 60--80\% 降到 $<4\%$。
+  \item \textbf{Speculative decoding} 是分布\textbf{完全无损}的 2--4$\times$ 加速，核心是 rejection sampling。
+  \item \textbf{Flash Attention} 是精确算法，通过 tiling 将注意力显存从 $O(N^2)$ 降到 $O(N)$，同时更快。
+  \item 采样策略（temperature + top-$k$ + top-$p$）直接控制生成质量和多样性的权衡。
+\end{enumerate}
+\end{examtip}
+
+\textbf{延伸阅读}：
+\begin{itemize}
+  \item Kwon et al., \emph{Efficient Memory Management for Large Language Model Serving with PagedAttention} (SOSP 2023) --- vLLM 的核心论文，PagedAttention 的提出
+  \item Leviathan et al., \emph{Fast Inference from Transformers via Speculative Decoding} (ICML 2023) --- speculative decoding 的理论与实验
+  \item Dao et al., \emph{FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness} (NeurIPS 2022) --- Flash Attention v1
+  \item Dao, \emph{FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning} (2023) --- 更好的并行化方案
+  \item Holtzman et al., \emph{The Curious Case of Neural Text Degeneration} (ICLR 2020) --- top-$p$ (nucleus) sampling 的提出
+  \item DeepSeek AI, \emph{DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model} (2024) --- Multi-Head Latent Attention (MLA) 的提出
+  \item vLLM Project: \texttt{https://github.com/vllm-project/vllm} --- 开源推理框架，最好的学习材料
+\end{itemize}

@@ -1,0 +1,803 @@
+\chapter{Multimodality / \cn{多模态}}
+\label{ch:multimodality}
+
+% ── 本章要点 ──
+\begin{examtip}[本章知识要点]
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{节} & \textbf{内容} \\
+\midrule
+\S\ref{sec:ch14-clip} CLIP 与视觉编码器 & 对比学习、ViT 架构、图像编码为特征序列 \\
+\S\ref{sec:ch14-vit} Vision Transformer & 图像切分 patch、线性投影、位置编码、Transformer 编码 \\
+\S\ref{sec:ch14-projection} 投影层 & MLP 对齐视觉与文本嵌入空间 \\
+\S\ref{sec:ch14-llava} LLaVA 架构 & 图像到 patch 嵌入到投影到拼接文本 token 到 LLM \\
+\S\ref{sec:ch14-instruct} 视觉指令微调 & 两阶段训练、图文对话数据 \\
+\S\ref{sec:ch14-tokenization} 图像 Token 化替代方案 & VQ-VAE 离散 token、动态分辨率 \\
+\S\ref{sec:ch14-pipeline} 多模态训练流水线 & 预训练、对齐、微调的完整流程 \\
+\bottomrule
+\end{tabularx}
+\end{examtip}
+
+% ── 词汇表 ──
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch14:vocab}
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{English} & \textbf{中文} & \textbf{首次出现} \\
+\midrule
+multimodal model & 多模态模型 & \S\ref{sec:ch14-clip} \\
+contrastive learning & 对比学习 & \S\ref{sec:ch14-clip} \\
+CLIP (Contrastive Language–Image Pre-training) & 对比语言--图像预训练 & \S\ref{sec:ch14-clip} \\
+Vision Transformer (ViT) & 视觉 Transformer & \S\ref{sec:ch14-vit} \\
+patch embedding & 图像块嵌入 & \S\ref{sec:ch14-vit} \\
+CLS token & 分类 token & \S\ref{sec:ch14-vit} \\
+projection layer & 投影层 & \S\ref{sec:ch14-projection} \\
+modality alignment & 模态对齐 & \S\ref{sec:ch14-projection} \\
+visual instruction tuning & 视觉指令微调 & \S\ref{sec:ch14-instruct} \\
+VQ-VAE & 向量量化变分自编码器 & \S\ref{sec:ch14-tokenization} \\
+codebook & 码本 & \S\ref{sec:ch14-tokenization} \\
+dynamic resolution & 动态分辨率 & \S\ref{sec:ch14-tokenization} \\
+\bottomrule
+\end{tabularx}
+\end{vocab}
+
+% ============================================================
+\section{CLIP 与视觉编码器 / \cn{CLIP and Vision Encoders}}
+\label{sec:ch14-clip}
+% ============================================================
+
+多模态大语言模型（Multimodal LLM）的核心目标是让语言模型"看到"图像。要实现这一点，首先需要一个\vocabterm{vision encoder}{视觉编码器}，将图像转换为语言模型能理解的特征向量序列。目前最成功的视觉编码器来自 \vocabterm{CLIP}{对比语言--图像预训练}。
+
+\begin{definition}{CLIP（Contrastive Language–Image Pre-training）}{ch14:def:clip}
+CLIP 是一种用\vocabterm{contrastive learning}{对比学习}训练的双塔模型：一个图像编码器（通常为 ViT）和一个文本编码器（Transformer），在大规模图文对数据上联合训练。训练目标是：对于正确的图文配对 $(I_i, T_i)$，最大化其嵌入向量的余弦相似度；对于不匹配的配对，最小化相似度。
+\end{definition}
+
+\subsection{对比学习目标 / Contrastive Learning Objective}
+
+给定一个 batch 中 $N$ 个图文对，CLIP 计算 $N \times N$ 的相似度矩阵。令 $\mathbf{v}_i$ 为第 $i$ 张图像的嵌入，$\mathbf{t}_j$ 为第 $j$ 个文本的嵌入，则：
+\begin{equation}
+\label{eq:ch14:clip-sim}
+s_{ij} = \frac{\mathbf{v}_i^\top \mathbf{t}_j}{\|\mathbf{v}_i\| \cdot \|\mathbf{t}_j\|} \cdot \exp(\tau)
+\end{equation}
+其中 $\tau$ 是可学习的温度参数。训练损失为图像到文本和文本到图像两个方向的交叉熵之和：
+\begin{equation}
+\label{eq:ch14:clip-loss}
+\mathcal{L}_{\text{CLIP}} = \frac{1}{2}\left[\mathcal{L}_{\text{I} \to \text{T}} + \mathcal{L}_{\text{T} \to \text{I}}\right]
+\end{equation}
+其中 $\mathcal{L}_{\text{I} \to \text{T}} = -\frac{1}{N}\sum_{i=1}^{N} \log \frac{\exp(s_{ii})}{\sum_{j=1}^{N}\exp(s_{ij})}$ 是从图像出发，判断哪个文本与之匹配的分类损失。
+
+% ── CLIP 对比学习示意图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.6cm]
+  % Image encoder column
+  \node[draw, rounded corners=3pt, fill=lightblue, minimum width=2.8cm, minimum height=0.7cm, thick] (img1) {Image $I_1$};
+  \node[draw, rounded corners=3pt, fill=lightblue, minimum width=2.8cm, minimum height=0.7cm, thick, below=0.3cm of img1] (img2) {Image $I_2$};
+  \node[below=0.2cm of img2, color=textmuted] (imgdots) {$\vdots$};
+  \node[draw, rounded corners=3pt, fill=lightblue, minimum width=2.8cm, minimum height=0.7cm, thick, below=0.2cm of imgdots] (imgN) {Image $I_N$};
+
+  % Image encoder
+  \node[draw, rounded corners=3pt, fill=lightpurple, minimum width=2.8cm, minimum height=0.9cm, thick, right=1.2cm of img2] (vit) {ViT Encoder};
+
+  % Text encoder column
+  \node[draw, rounded corners=3pt, fill=lightyellow, minimum width=2.8cm, minimum height=0.7cm, thick, right=5cm of img1] (txt1) {Text $T_1$};
+  \node[draw, rounded corners=3pt, fill=lightyellow, minimum width=2.8cm, minimum height=0.7cm, thick, below=0.3cm of txt1] (txt2) {Text $T_2$};
+  \node[below=0.2cm of txt2, color=textmuted] (txtdots) {$\vdots$};
+  \node[draw, rounded corners=3pt, fill=lightyellow, minimum width=2.8cm, minimum height=0.7cm, thick, below=0.2cm of txtdots] (txtN) {Text $T_N$};
+
+  % Text encoder
+  \node[draw, rounded corners=3pt, fill=lightpurple, minimum width=2.8cm, minimum height=0.9cm, thick, left=1.2cm of txt2] (texenc) {Text Encoder};
+
+  % Similarity matrix in middle
+  \node[draw, thick, fill=bgaccent, minimum width=1.8cm, minimum height=1.8cm, below=1.2cm of vit, xshift=1.5cm, align=center] (sim) {$N \times N$\\sim matrix};
+
+  % Arrows
+  \draw[-{Stealth[length=4pt]}, thick] (img1.east) -- ++(0.3,0) |- (vit.west);
+  \draw[-{Stealth[length=4pt]}, thick] (imgN.east) -- ++(0.3,0) |- (vit.west);
+  \draw[-{Stealth[length=4pt]}, thick] (txt1.west) -- ++(-0.3,0) |- (texenc.east);
+  \draw[-{Stealth[length=4pt]}, thick] (txtN.west) -- ++(-0.3,0) |- (texenc.east);
+  \draw[-{Stealth[length=4pt]}, thick, color=defblue] (vit.south) |- (sim.west);
+  \draw[-{Stealth[length=4pt]}, thick, color=defblue] (texenc.south) |- (sim.east);
+
+  % Labels
+  \node[below=0.3cm of sim, font=\scriptsize, color=redprimary, align=center] {对角线最大化\\非对角线最小化};
+\end{tikzpicture}
+\end{center}
+
+\begin{keypoint}
+CLIP 的训练不需要人工标注，只需要从互联网收集的图文对。训练完成后，图像编码器能产生与语义内容对应的特征向量，这使其成为多模态 LLM 的理想视觉骨干网络。
+\end{keypoint}
+
+\begin{remark}
+CLIP 的关键洞见是：文本天然是图像语义的"标签"。通过对比学习，模型学会了将图像映射到与其对应文本描述相似的向量空间位置。后续的多模态模型（如 LLaVA）正是利用了 CLIP 编码器已经与语言语义对齐的这一特性。
+\end{remark}
+
+% ============================================================
+\section{Vision Transformer (ViT) / \cn{视觉 Transformer}}
+\label{sec:ch14-vit}
+% ============================================================
+
+CLIP 的图像编码器通常使用 \vocabterm{Vision Transformer}{视觉 Transformer}（ViT）。ViT 的核心思想是：将图像看作一系列 patch（图像块），像处理文本 token 一样用标准 Transformer 编码器处理。
+
+\begin{definition}{Vision Transformer (ViT)}{ch14:def:vit}
+ViT 将大小为 $H \times W$ 的图像切分为 $P \times P$ 大小的不重叠 patch，每个 patch 展平后通过线性投影得到一个嵌入向量，再加上位置编码，送入标准的 Transformer 编码器。
+\end{definition}
+
+\subsection{Patch 化流程 / Patchification}
+
+给定一张 $224 \times 224 \times 3$ 的 RGB 图像，使用 patch 大小 $P = 14$：
+\begin{enumerate}
+  \item \textbf{切分}：将图像切成 $\frac{224}{14} \times \frac{224}{14} = 16 \times 16 = 256$ 个 patch
+  \item \textbf{展平}：每个 patch 为 $14 \times 14 \times 3 = 588$ 维向量
+  \item \textbf{线性投影}：通过权重矩阵 $W_p \in \R^{588 \times D_{\text{vis}}}$ 映射到隐藏维度
+\end{enumerate}
+
+对于 CLIP ViT-L/14，隐藏维度 $D_{\text{vis}} = 1024$，得到 patch 嵌入矩阵：
+\begin{equation}
+\label{eq:ch14:patch-embed}
+\mathbf{E}_{\text{patch}} = \text{Patchify}(I) \cdot W_p \in \R^{256 \times 1024}
+\end{equation}
+
+\subsection{CLS Token 与位置编码}
+
+在 patch 嵌入序列前面拼接一个可学习的 \vocabterm{CLS token}{分类 token} $\mathbf{e}_{\text{cls}} \in \R^{D_{\text{vis}}}$，然后加上位置编码 $\mathbf{E}_{\text{pos}} \in \R^{257 \times D_{\text{vis}}}$：
+\begin{equation}
+\label{eq:ch14:vit-input}
+\mathbf{Z}^{(0)} = [\mathbf{e}_{\text{cls}};\; \mathbf{E}_{\text{patch}}] + \mathbf{E}_{\text{pos}} \in \R^{257 \times D_{\text{vis}}}
+\end{equation}
+
+经过 Transformer 编码器（CLIP ViT-L 有 24 层）后，取所有 patch 位置的输出作为图像特征序列（去掉 CLS token）：
+\begin{equation}
+\label{eq:ch14:vit-output}
+\mathbf{Z}^{(L)} = \text{TransformerEncoder}(\mathbf{Z}^{(0)}) \in \R^{257 \times D_{\text{vis}}}
+\end{equation}
+在 LLaVA 中，使用去掉 CLS 的 256 个 patch token 作为视觉特征。
+
+% ── ViT Patch 嵌入图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.5cm]
+  % Original image
+  \node[draw, thick, fill=lightblue, minimum width=3cm, minimum height=3cm] (img) {};
+  \node[below=0.1cm of img, font=\scriptsize] {$224 \times 224 \times 3$};
+  \node[above=0.1cm of img, font=\small\bfseries, color=defblue] {Input Image};
+
+  % Grid overlay
+  \draw[step=0.75cm, color=defblue, thin] ([xshift=-1.5cm, yshift=-1.5cm]img.center) grid ([xshift=1.5cm, yshift=1.5cm]img.center);
+
+  % Arrow to patches
+  \draw[-{Stealth[length=5pt]}, thick] (img.east) -- ++(1.0,0) node[midway, above, font=\scriptsize] {\text{切分}};
+
+  % Patches column
+  \node[draw, thick, fill=lightyellow, minimum width=1.2cm, minimum height=0.5cm, right=1.5cm of img, yshift=1.0cm] (p1) {\scriptsize patch 1};
+  \node[draw, thick, fill=lightyellow, minimum width=1.2cm, minimum height=0.5cm, below=0.15cm of p1] (p2) {\scriptsize patch 2};
+  \node[below=0.1cm of p2, color=textmuted, font=\scriptsize] (pdots) {$\vdots$};
+  \node[draw, thick, fill=lightyellow, minimum width=1.2cm, minimum height=0.5cm, below=0.1cm of pdots] (pN) {\scriptsize patch 256};
+  \node[below=0.1cm of pN, font=\scriptsize] {$256 \times 588$};
+
+  % Arrow to projection
+  \draw[-{Stealth[length=5pt]}, thick] (pN.east -| p1.east) ++(0.3, 0.8) -- ++(0.8,0) node[midway, above, font=\scriptsize] {$W_p$};
+
+  % Embeddings column
+  \node[draw, thick, fill=lightgreen, minimum width=1.8cm, minimum height=0.5cm, right=3.5cm of p1] (e0) {\scriptsize CLS};
+  \node[draw, thick, fill=lightgreen, minimum width=1.8cm, minimum height=0.5cm, below=0.15cm of e0] (e1) {\scriptsize emb 1};
+  \node[draw, thick, fill=lightgreen, minimum width=1.8cm, minimum height=0.5cm, below=0.15cm of e1] (e2) {\scriptsize emb 2};
+  \node[below=0.1cm of e2, color=textmuted, font=\scriptsize] (edots) {$\vdots$};
+  \node[draw, thick, fill=lightgreen, minimum width=1.8cm, minimum height=0.5cm, below=0.1cm of edots] (eN) {\scriptsize emb 256};
+  \node[below=0.1cm of eN, font=\scriptsize] {$257 \times 1024$};
+
+  % Arrow for position embedding
+  \node[right=0.6cm of e1, font=\scriptsize, color=redprimary] (pos) {$+ \;\mathbf{E}_{\text{pos}}$};
+
+  % Arrow to transformer
+  \draw[-{Stealth[length=5pt]}, thick] (eN.east -| e0.east) ++(0.3, 0.8) -- ++(1.2,0) node[midway, above, font=\scriptsize] {\text{Transformer}};
+
+  % Output
+  \node[draw, thick, fill=lightpurple, minimum width=1.8cm, minimum height=1.5cm, right=6.0cm of e1, align=center] (out) {\scriptsize $257 \times 1024$\\\scriptsize 视觉特征};
+\end{tikzpicture}
+\end{center}
+
+\begin{example}{ViT 计算量估算}{ch14:ex:vit-compute}
+对于 CLIP ViT-L/14，输入图像 $224 \times 224$：
+\begin{itemize}
+  \item Patch 数：$256$，加 CLS 后序列长度 $n = 257$
+  \item 隐藏维度：$D_{\text{vis}} = 1024$
+  \item 层数：$L = 24$，每层包含自注意力和 FFN
+  \item 自注意力的计算量约为 $O(n^2 \cdot D_{\text{vis}})$ per layer
+  \item 总序列长度 $257$ 远小于 LLM 常见的 $4096$+，因此 ViT 的计算量通常只占整个多模态模型的一小部分
+\end{itemize}
+\end{example}
+
+\begin{warningbox}[固定分辨率的限制]
+传统 ViT 使用\textbf{可学习的绝对位置编码}，形状固定为 $[N_{\text{patch}} + 1,\; D]$。这意味着输入图像大小必须固定（如 $224 \times 224$），否则 patch 数量不匹配，位置编码维度报错。后续模型（如 Qwen2-VL）通过引入 2D-RoPE 解决了这一问题——不再学习固定位置嵌入，而是用旋转位置编码根据 patch 的 (row, column) 坐标动态生成位置信息，从而支持任意分辨率和宽高比。
+\end{warningbox}
+
+% ============================================================
+\section{投影层 / \cn{Projection Layer}}
+\label{sec:ch14-projection}
+% ============================================================
+
+CLIP 编码器输出的视觉特征维度（如 $D_{\text{vis}} = 1024$）通常与 LLM 的隐藏维度（如 $D = 4096$）不同。因此需要一个\vocabterm{projection layer}{投影层}将视觉特征映射到 LLM 的嵌入空间。
+
+\begin{definition}{模态投影层（Modality Projection Layer）}{ch14:def:projection}
+投影层是一个可学习的映射 $f_{\text{proj}}: \R^{D_{\text{vis}}} \to \R^{D}$，将视觉编码器输出的每个 token 独立地映射到 LLM 的嵌入维度。最简单的形式是一个线性层 $W_{\text{proj}} \in \R^{D_{\text{vis}} \times D}$，LLaVA 1.0 即采用此方案。LLaVA 1.5 升级为两层 MLP（带 GELU 激活函数），以增强对齐能力。
+\end{definition}
+
+投影过程对每个 patch token 独立进行：
+\begin{equation}
+\label{eq:ch14:projection}
+\mathbf{h}_i^{\text{vis}} = f_{\text{proj}}(\mathbf{z}_i) \in \R^{D}, \quad i = 1, \ldots, 256
+\end{equation}
+
+对于 LLaVA 1.5 的 MLP 投影：
+\begin{equation}
+\label{eq:ch14:mlp-proj}
+f_{\text{proj}}(\mathbf{z}) = W_2 \cdot \text{GELU}(W_1 \mathbf{z} + \mathbf{b}_1) + \mathbf{b}_2
+\end{equation}
+其中 $W_1 \in \R^{D_{\text{vis}} \times D}$，$W_2 \in \R^{D \times D}$。
+
+% ── 投影层示意图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.6cm,
+  block/.style={draw, rounded corners=3pt, minimum width=3.8cm, minimum height=0.8cm, align=center, thick}]
+
+  % Visual features
+  \node[block, fill=lightblue] (vis) {CLIP \text{视觉特征}\\$256 \times 1024$};
+
+  % Token-wise
+  \node[above=0.3cm of vis, font=\scriptsize, color=textmuted] {\text{对每个 token 独立操作}};
+
+  % Linear 1
+  \node[block, fill=lightyellow, above=0.8cm of vis] (w1) {$W_1$: Linear$(1024, 4096)$};
+
+  % GELU
+  \node[block, fill=lightgreen, above=of w1] (gelu) {GELU \text{激活函数}};
+
+  % Linear 2
+  \node[block, fill=lightyellow, above=of gelu] (w2) {$W_2$: Linear$(4096, 4096)$};
+
+  % Output
+  \node[block, fill=lightpurple, above=of w2] (out) {\text{视觉嵌入}\\$256 \times 4096$};
+
+  % Arrows
+  \draw[-{Stealth[length=5pt]}, thick] (vis) -- (w1);
+  \draw[-{Stealth[length=5pt]}, thick] (w1) -- (gelu);
+  \draw[-{Stealth[length=5pt]}, thick] (gelu) -- (w2);
+  \draw[-{Stealth[length=5pt]}, thick] (w2) -- (out);
+
+  % Dimension annotation
+  \node[right=0.8cm of vis, font=\scriptsize, color=textmuted] {$D_{\text{vis}} = 1024$};
+  \node[right=0.8cm of out, font=\scriptsize, color=textmuted] {$D = 4096$};
+
+  % Brace
+  \draw[decorate, decoration={brace, amplitude=6pt}, thick, color=redprimary]
+    ([xshift=-2.5cm]w1.south west) -- ([xshift=-2.5cm]w2.north west)
+    node[midway, left=8pt, color=redprimary, font=\scriptsize, align=center] {MLP\\Proj};
+\end{tikzpicture}
+\end{center}
+
+\begin{remark}
+为什么需要投影层？CLIP 训练时的优化目标是对比学习（图文匹配），而 LLM 的训练目标是自回归语言建模。两者的嵌入空间虽然在语义上有一定对应关系（都编码了语义信息），但在几何结构上并不完全匹配。投影层的作用就是学习一个"翻译"映射，让视觉特征"说 LLM 听得懂的话"。
+\end{remark}
+
+\begin{keypoint}
+投影层的设计选择体现了一个重要的工程权衡：简单的线性层参数少、训练快，但表达力有限；MLP 增加了非线性变换能力，能更好地对齐两个模态。LLaVA 1.5 实验表明，从线性层升级到两层 MLP 带来了显著的性能提升。
+\end{keypoint}
+
+% ============================================================
+\section{LLaVA 架构 / \cn{LLaVA Architecture}}
+\label{sec:ch14-llava}
+% ============================================================
+
+\vocabterm{LLaVA}{大型语言--视觉助手}（Large Language-and-Vision Assistant）是最具代表性的多模态 LLM 架构之一。它将预训练的 CLIP 视觉编码器与预训练的 LLM 通过投影层连接起来，构成一个端到端的多模态模型。
+
+\begin{definition}{LLaVA 架构}{ch14:def:llava}
+LLaVA 由三个模块组成：
+\begin{enumerate}
+  \item \textbf{视觉编码器}：预训练的 CLIP ViT（如 ViT-L/14，$D_{\text{vis}} = 1024$）
+  \item \textbf{投影层}：将视觉特征映射到 LLM 维度（$1024 \to 4096$）
+  \item \textbf{语言模型}：预训练的 LLM（如 Vicuna/LLaMA，$D = 4096$）
+\end{enumerate}
+图像经过视觉编码器和投影层后产生的 256 个视觉 token，与文本 token 序列拼接，作为统一输入送入 LLM。
+\end{definition}
+
+\subsection{完整数据流 / Full Data Pipeline}
+
+LLaVA 的完整数据流如下：
+
+\begin{enumerate}
+  \item \textbf{输入}：一张 $224 \times 224 \times 3$ 的图像
+  \item \textbf{Patchify}：切分为 $256$ 个大小为 $14 \times 14 \times 3 = 588$ 维的 patch → $[256, 588]$
+  \item \textbf{线性投影}：每个 patch 独立映射到 $D_{\text{vis}}$ 维 → $[256, 1024]$
+  \item \textbf{CLS + 位置编码}：拼接 CLS token，加位置编码 → $[257, 1024]$
+  \item \textbf{CLIP 编码器}：24 层 Transformer 编码 → $[257, 1024]$，取 256 个 patch token → $[256, 1024]$
+  \item \textbf{投影层}：$W_{\text{proj}}$ 独立映射每个 token → $[256, 4096]$
+  \item \textbf{拼接文本}：与 $N$ 个文本 token 的嵌入 $[N, 4096]$ 拼接 → $[256 + N, 4096]$
+  \item \textbf{LLM 推理}：送入 LLM Transformer → 自回归生成文本
+\end{enumerate}
+
+% ── LLaVA 架构图（完整流水线） ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.5cm,
+  block/.style={draw, rounded corners=3pt, minimum width=4.5cm, minimum height=0.85cm, align=center, thick},
+  arrow/.style={-{Stealth[length=5pt]}, thick},
+  dimlab/.style={font=\scriptsize, color=textmuted}]
+
+  % Image input
+  \node[block, fill=lightblue] (input) {Input Image\\$224 \times 224 \times 3$};
+
+  % Patchify
+  \node[block, fill=lightyellow, above=of input] (patch) {Patchify\\$[256, 588]$};
+
+  % Linear Projection
+  \node[block, fill=lightyellow, above=of patch] (linproj) {Linear Projection\\$[256, 1024]$};
+
+  % CLS + pos
+  \node[block, fill=lightgreen, above=of linproj] (cls) {Prepend CLS + Position Emb\\$[257, 1024]$};
+
+  % CLIP encoder
+  \node[block, fill=lightpurple, above=of cls] (clip) {CLIP ViT Encoder (24 \text{层})\\$[256, 1024]$ (\text{去 CLS})};
+
+  % Projection
+  \node[block, fill=bgaccent, above=of clip] (proj) {Projection $W_{\text{proj}}$\\$[256, 4096]$};
+
+  % Text tokens - to the right
+  \node[block, fill=lightyellow, right=2cm of proj] (text) {Text Token Embeddings\\$[N, 4096]$};
+
+  % Concatenation
+  \node[block, fill=lightgreen, above=of proj, xshift=2.5cm] (concat) {Concatenate\\$[256 + N, 4096]$};
+
+  % LLM
+  \node[block, fill=lightpurple, above=of concat] (llm) {LLM Transformer\\$\text{自回归生成}$};
+
+  % Output
+  \node[block, fill=lightblue, above=of llm] (output) {Text Output};
+
+  % Arrows
+  \draw[arrow] (input) -- (patch);
+  \draw[arrow] (patch) -- (linproj);
+  \draw[arrow] (linproj) -- (cls);
+  \draw[arrow] (cls) -- (clip);
+  \draw[arrow] (clip) -- (proj);
+  \draw[arrow] (proj) -- (concat);
+  \draw[arrow] (text) -- (concat);
+  \draw[arrow] (concat) -- (llm);
+  \draw[arrow] (llm) -- (output);
+
+  % Left brace for visual encoder
+  \draw[decorate, decoration={brace, amplitude=8pt, mirror}, thick, color=redprimary]
+    ([xshift=-3cm]patch.south west) -- ([xshift=-3cm]clip.north west)
+    node[midway, left=10pt, color=redprimary, font=\scriptsize, align=center] {\text{视觉编码器}\\(frozen)};
+
+  % Right brace for LLM
+  \draw[decorate, decoration={brace, amplitude=8pt}, thick, color=defblue]
+    ([xshift=3cm]llm.south east) -- ([xshift=3cm]llm.north east)
+    node[midway, right=10pt, color=defblue, font=\scriptsize, align=center] {LLM\\(frozen/tuned)};
+\end{tikzpicture}
+\end{center}
+
+\begin{example}{LLaVA 维度追踪}{ch14:ex:llava-dims}
+假设输入一张图像，附带文本 prompt \texttt{"Describe this image."} 被 tokenize 为 5 个 token。追踪各阶段的张量维度：
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{阶段} & \textbf{维度} \\
+\midrule
+原始图像 & $[224, 224, 3]$ \\
+Patch 化 & $[256, 588]$ \\
+线性投影 & $[256, 1024]$ \\
+加 CLS + 位置编码 & $[257, 1024]$ \\
+CLIP 编码器输出（去 CLS） & $[256, 1024]$ \\
+投影层输出 & $[256, 4096]$ \\
+文本嵌入 & $[5, 4096]$ \\
+\textbf{拼接后送入 LLM} & $\mathbf{[261, 4096]}$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{example}
+
+\begin{warningbox}[视觉 Token 的计算开销]
+256 个视觉 token 意味着每张图像占用 256 个"词"的位置。在自注意力机制中，计算量与序列长度的平方成正比。因此一张图像的计算开销相当可观——这也是后续工作（如 LLaVA-NeXT、Qwen2-VL）探索动态分辨率和 token 压缩的动机之一。
+\end{warningbox}
+
+% ============================================================
+\section{视觉指令微调 / \cn{Visual Instruction Tuning}}
+\label{sec:ch14-instruct}
+% ============================================================
+
+LLaVA 的训练分为两个阶段：\textbf{预训练对齐}和\textbf{指令微调}。
+
+\begin{definition}{视觉指令微调（Visual Instruction Tuning）}{ch14:def:instruct}
+\vocabterm{Visual instruction tuning}{视觉指令微调}是指在图文指令数据上微调多模态模型，使其能够理解图像并根据自然语言指令生成回复。数据格式为多轮对话：
+\[
+\text{<image>} \;\|\; \text{User: [question]} \;\|\; \text{Assistant: [answer]}
+\]
+\end{definition}
+
+\subsection{阶段一：预训练对齐 / Pre-training Alignment}
+
+\begin{itemize}
+  \item \textbf{目标}：训练投影层，使视觉特征与 LLM 的嵌入空间对齐
+  \item \textbf{数据}：约 60 万条图像--标题对（image-caption pairs），来自 CC3M 等数据集
+  \item \textbf{冻结参数}：视觉编码器（CLIP ViT）冻结，LLM 冻结
+  \item \textbf{可训练参数}：仅投影层 $W_{\text{proj}}$
+  \item \textbf{训练目标}：标准的自回归语言建模损失
+\end{itemize}
+
+\begin{equation}
+\label{eq:ch14:stage1-loss}
+\mathcal{L}_{\text{stage1}} = -\sum_{t=1}^{T} \log P(x_t \mid \mathbf{h}_1^{\text{vis}}, \ldots, \mathbf{h}_{256}^{\text{vis}}, x_1, \ldots, x_{t-1})
+\end{equation}
+
+\subsection{阶段二：端到端微调 / End-to-End Fine-tuning}
+
+\begin{itemize}
+  \item \textbf{目标}：在丰富的图文指令数据上端到端微调模型
+  \item \textbf{数据}：约 15 万条视觉指令数据（包括多轮对话、详细描述、推理任务）
+  \item \textbf{冻结参数}：视觉编码器（CLIP ViT）继续冻结
+  \item \textbf{可训练参数}：投影层 + LLM 全部参数
+  \item \textbf{训练目标}：仅对 assistant 的回复计算损失（不对图像 token 和用户指令计算损失）
+\end{itemize}
+
+\begin{equation}
+\label{eq:ch14:stage2-loss}
+\mathcal{L}_{\text{stage2}} = -\sum_{t \in \mathcal{A}} \log P(x_t \mid \text{visual tokens}, x_{<t})
+\end{equation}
+其中 $\mathcal{A}$ 是 assistant 回复的 token 位置集合。
+
+\begin{templatebox}[LLaVA 两阶段训练总结]
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+ & \textbf{阶段一：对齐预训练} & \textbf{阶段二：指令微调} \\
+\midrule
+\textbf{数据} & 60 万图文对 & 15 万视觉指令 \\
+\textbf{CLIP ViT} & \textcolor{redprimary}{冻结} & \textcolor{redprimary}{冻结} \\
+\textbf{投影层} & \textcolor{thmgreen}{可训练} & \textcolor{thmgreen}{可训练} \\
+\textbf{LLM} & \textcolor{redprimary}{冻结} & \textcolor{thmgreen}{可训练} \\
+\textbf{目的} & 让投影层学会"翻译" & 让整个模型学会理解指令 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{templatebox}
+
+\begin{remark}
+阶段一冻结 LLM 的原因：如果投影层尚未学会有效映射就让 LLM 一起更新，LLM 可能会被"带偏"——它可能学会忽略视觉 token 而只依赖文本上下文来生成答案。先冻结 LLM，强迫投影层学会将视觉信息编码为 LLM 可理解的格式。
+\end{remark}
+
+% ============================================================
+\section{图像 Token 化替代方案 / \cn{Alternative Image Tokenization}}
+\label{sec:ch14-tokenization}
+% ============================================================
+
+LLaVA 使用连续的 CLIP 特征向量作为视觉表示。另一条技术路线是将图像转换为\textbf{离散 token}——和文本一样的离散整数序列。这条路线的代表方法是 \vocabterm{VQ-VAE}{向量量化变分自编码器}。
+
+\begin{definition}{VQ-VAE（Vector Quantized Variational Autoencoder）}{ch14:def:vqvae}
+VQ-VAE 由三部分组成：
+\begin{enumerate}
+  \item \textbf{编码器}：将图像编码为连续特征图 $\mathbf{Z} \in \R^{h \times w \times d}$
+  \item \textbf{向量量化器}（含码本）：码本包含 $K$ 个可学习的嵌入向量 $\{e_1, \ldots, e_K\}$，$e_k \in \R^d$；将每个空间位置的连续向量替换为码本中最近的向量
+  \item \textbf{解码器}：从量化后的表示重建图像
+\end{enumerate}
+量化操作：
+\[
+q(\mathbf{z}_{ij}) = e_{k^*}, \quad k^* = \arg\min_{k} \|\mathbf{z}_{ij} - e_k\|_2
+\]
+\end{definition}
+
+通过 VQ-VAE，一张图像可以被编码为一个整数序列（码本索引），从而像文本 token 一样被处理。
+
+% ── VQ-VAE Token 化图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.6cm,
+  block/.style={draw, rounded corners=3pt, minimum width=3.2cm, minimum height=0.8cm, align=center, thick},
+  arrow/.style={-{Stealth[length=5pt]}, thick}]
+
+  % Input image
+  \node[block, fill=lightblue] (img) {Input Image\\$H \times W \times 3$};
+
+  % Encoder
+  \node[block, fill=lightyellow, right=1.0cm of img] (enc) {CNN Encoder\\$h \times w \times d$};
+
+  % Quantize
+  \node[block, fill=bgaccent, right=1.0cm of enc] (quant) {Quantize\\$h \times w$};
+
+  % Codebook
+  \node[draw, thick, fill=lightpurple, minimum width=1.5cm, minimum height=1.8cm, below=0.6cm of quant, align=center, rounded corners=3pt] (codebook) {\scriptsize $e_1$\\\scriptsize $e_2$\\\scriptsize $\vdots$\\\scriptsize $e_K$};
+  \node[below=0.1cm of codebook, font=\scriptsize, color=textmuted] {\text{码本}};
+
+  % Token sequence
+  \node[block, fill=lightgreen, right=1.0cm of quant] (tokens) {Token IDs\\$[k_1, k_2, \ldots]$};
+
+  % Decoder
+  \node[block, fill=lightyellow, right=1.0cm of tokens] (dec) {CNN Decoder\\$H \times W \times 3$};
+
+  % Arrows
+  \draw[arrow] (img) -- (enc);
+  \draw[arrow] (enc) -- (quant);
+  \draw[arrow] (quant) -- (tokens);
+  \draw[arrow] (tokens) -- (dec);
+  \draw[arrow, dashed, color=redprimary] (codebook) -- (quant);
+
+  % Lookup label
+  \node[left=0.1cm of codebook, font=\scriptsize, color=redprimary, align=right] {\text{最近邻}\\$\text{查找}$};
+\end{tikzpicture}
+\end{center}
+
+\subsection{连续 vs.\ 离散表示}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+& \textbf{连续表示（CLIP 特征）} & \textbf{离散表示（VQ-VAE Token）} \\
+\midrule
+\textbf{代表模型} & LLaVA, Qwen-VL & DALL-E, Chameleon \\
+\textbf{表示形式} & 浮点向量序列 & 整数索引序列 \\
+\textbf{信息保留} & 高（无量化损失） & 受码本大小 $K$ 限制 \\
+\textbf{与 LLM 的统一} & 需要投影层对齐 & 直接嵌入 lookup（与文本 token 统一） \\
+\textbf{可否生成图像} & 不直接支持 & 可用自回归方式生成 \\
+\textbf{主流地位} & 当前理解类模型的主流 & 生成类/统一模型常用 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{keypoint}
+离散 token 化的优势在于\textbf{架构统一性}：图像和文本都变成了 token 序列，可以用同一个 Transformer 进行自回归建模，不需要额外的投影层。缺点是量化过程会损失信息——码本大小 $K$ 决定了能表达的视觉细节上限。
+\end{keypoint}
+
+\subsection{动态分辨率 / Dynamic Resolution}
+
+传统 ViT 受限于固定的位置编码数量，只能处理固定大小的图像。后续模型提出了多种解决方案：
+
+\subsubsection{LLaVA-NeXT：多区域裁剪}
+
+将高分辨率图像切分为多个区域（crops），每个区域独立通过 CLIP 编码，最后拼接所有区域的特征：
+\begin{itemize}
+  \item 例如 $672 \times 672$ 的图像切成 $3 \times 3 = 9$ 个 $224 \times 224$ 的区域
+  \item 每个区域产生 256 个 token → 总共 $9 \times 256 = 2304$ 个视觉 token
+  \item 再加上整张图的缩略图 256 token → 总共 2560 个视觉 token
+\end{itemize}
+
+\subsubsection{Qwen2-VL：2D-RoPE}
+
+更优雅的解决方案是直接改用 \textbf{2D-RoPE}（二维旋转位置编码）：
+\begin{itemize}
+  \item Patch 大小固定，但不再使用可学习的绝对位置编码
+  \item 位置编码为 (row, column) 坐标，由 RoPE 动态生成
+  \item 天然支持任意分辨率和宽高比，无需切图
+\end{itemize}
+
+\begin{remark}
+从 ViT 到 Qwen2-VL 的演进历程可以总结为一句话：我们之前被限制在固定大小的图像上，仅仅是因为我们用了固定数量的可学习位置编码。一旦改用 RoPE 这样的动态位置编码，限制就自然消失了。
+\end{remark}
+
+% ============================================================
+\section{多模态训练流水线 / \cn{Multimodal Training Pipeline}}
+\label{sec:ch14-pipeline}
+% ============================================================
+
+构建一个完整的多模态 LLM 涉及多个训练阶段，每个阶段有不同的数据、训练策略和模块冻结方案。
+
+% ── 多模态训练流水线图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.4cm,
+  stage/.style={draw, rounded corners=5pt, minimum width=12cm, minimum height=1.8cm, thick, align=left, text width=11cm, inner sep=8pt},
+  arrow/.style={-{Stealth[length=5pt]}, thick, color=redprimary}]
+
+  % Stage 0
+  \node[stage, fill=lightblue] (s0) {
+    \textbf{\color{defblue}Stage 0: \text{独立预训练}}\\[3pt]
+    \textbullet\; CLIP ViT 在大规模图文对上对比学习训练\\
+    \textbullet\; LLM 在大规模文本语料上自回归预训练\\
+    \textbullet\; 两者完全独立，互不影响
+  };
+
+  % Stage 1
+  \node[stage, fill=lightyellow, below=0.6cm of s0] (s1) {
+    \textbf{\color{exorange}Stage 1: \text{对齐预训练（Feature Alignment）}}\\[3pt]
+    \textbullet\; 冻结 CLIP ViT + 冻结 LLM\\
+    \textbullet\; 仅训练投影层 $W_{\text{proj}}$\\
+    \textbullet\; 数据：\textasciitilde 60 万图文对，损失：语言建模
+  };
+
+  % Stage 2
+  \node[stage, fill=lightgreen, below=0.6cm of s1] (s2) {
+    \textbf{\color{thmgreen}Stage 2: \text{视觉指令微调（Visual Instruction Tuning）}}\\[3pt]
+    \textbullet\; 冻结 CLIP ViT\\
+    \textbullet\; 训练投影层 + LLM\\
+    \textbullet\; 数据：\textasciitilde 15 万多轮视觉对话，损失：仅 assistant 回复
+  };
+
+  % Stage 3 (optional)
+  \node[stage, fill=lightpurple, below=0.6cm of s2] (s3) {
+    \textbf{\color{vocabpurple}Stage 3 (\text{可选}): RLHF / DPO \text{对齐}}\\[3pt]
+    \textbullet\; 用人类偏好数据进一步对齐多模态输出\\
+    \textbullet\; 减少幻觉（hallucination）、提升回复质量
+  };
+
+  % Arrows
+  \draw[arrow] (s0.south) -- (s1.north);
+  \draw[arrow] (s1.south) -- (s2.north);
+  \draw[arrow] (s2.south) -- (s3.north);
+
+  % Stage labels on left
+  \node[left=0.3cm of s0.north west, font=\scriptsize, color=defblue, anchor=east] {\textbf{0}};
+  \node[left=0.3cm of s1.north west, font=\scriptsize, color=exorange, anchor=east] {\textbf{1}};
+  \node[left=0.3cm of s2.north west, font=\scriptsize, color=thmgreen, anchor=east] {\textbf{2}};
+  \node[left=0.3cm of s3.north west, font=\scriptsize, color=vocabpurple, anchor=east] {\textbf{3}};
+\end{tikzpicture}
+\end{center}
+
+\subsection{当前范式 / Current Paradigm}
+
+当前多模态 LLM 的主流范式可以概括为：
+\begin{itemize}
+  \item \textbf{理解方向}：ViT 编码器 → 连续特征 → 投影 → LLM（如 LLaVA, Qwen-VL, InternVL）
+  \item \textbf{生成方向}：扩散模型（diffusion model）在像素空间操作（如 DALL-E 3, Stable Diffusion）
+  \item \textbf{统一方向}：将理解和生成统一到一个模型中（如 Chameleon），使用离散视觉 token
+\end{itemize}
+
+\begin{definition}{理解 vs.\ 生成的架构差异}{ch14:def:paradigm}
+多模态 LLM 的两大能力——\textbf{视觉理解}和\textbf{图像生成}——目前仍采用不同的技术路线：
+\begin{itemize}
+  \item \textbf{视觉理解}：图像 $\to$ ViT 编码器 $\to$ 连续特征向量 $\to$ 与文本 token 拼接 $\to$ LLM 解码
+  \item \textbf{图像生成}：文本 $\to$ 文本编码器 $\to$ 条件信号 $\to$ 扩散模型在像素/潜空间去噪
+\end{itemize}
+统一两者是活跃的研究方向，核心挑战在于自回归离散 token 生成的质量尚未追上扩散模型。
+\end{definition}
+
+\begin{keypoint}
+多模态 LLM 的核心设计理念是"复用"：不从零训练一个能理解图像的模型，而是将已有的、强大的视觉编码器（CLIP）和语言模型（LLaMA）通过一个轻量级的投影层连接起来。训练的大部分参数（CLIP 和 LLM 的权重）来自各自独立的预训练，只需要很少的新参数（投影层）和相对较小的对齐数据就能实现多模态能力。
+\end{keypoint}
+
+\subsection{多模态模型的幻觉问题 / Hallucination in Multimodal Models}
+
+多模态 LLM 面临的一个重要挑战是\vocabterm{hallucination}{幻觉}——模型生成的文本描述与图像内容不符。例如，模型可能"看到"图中不存在的物体，或者错误描述物体之间的空间关系。
+
+产生幻觉的原因包括：
+\begin{itemize}
+  \item \textbf{语言先验过强}：LLM 在纯文本训练中学到的统计规律可能覆盖视觉信息。例如，LLM 知道"厨房里通常有冰箱"，即使图中没有冰箱也可能生成相关描述。
+  \item \textbf{视觉信息瓶颈}：256 个 token 能承载的视觉细节有限，微小的物体或细节可能被丢失。
+  \item \textbf{对齐数据不足}：投影层训练数据的多样性和质量直接影响模态对齐效果。
+\end{itemize}
+
+缓解幻觉的方法包括：使用 RLHF/DPO 进行偏好对齐（Stage 3）、增加高质量视觉指令数据、引入视觉定位（grounding）机制等。
+
+% ── 多模态理解 vs 生成范式对比图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.4cm,
+  block/.style={draw, rounded corners=3pt, minimum width=2.2cm, minimum height=0.7cm, align=center, thick},
+  arrow/.style={-{Stealth[length=4pt]}, thick}]
+
+  % Understanding path
+  \node[font=\bfseries, color=defblue] (ulabel) {\text{视觉理解}};
+  \node[block, fill=lightblue, below=0.3cm of ulabel] (uimg) {Image};
+  \node[block, fill=lightyellow, right=0.6cm of uimg] (uvit) {ViT};
+  \node[block, fill=lightgreen, right=0.6cm of uvit] (uproj) {Proj};
+  \node[block, fill=lightpurple, right=0.6cm of uproj] (ullm) {LLM};
+  \node[block, fill=lightblue, right=0.6cm of ullm] (utext) {Text};
+  \draw[arrow] (uimg) -- (uvit);
+  \draw[arrow] (uvit) -- (uproj);
+  \draw[arrow] (uproj) -- (ullm);
+  \draw[arrow] (ullm) -- (utext);
+
+  % Generation path
+  \node[font=\bfseries, color=thmgreen, below=1.2cm of ulabel] (glabel) {\text{图像生成}};
+  \node[block, fill=lightblue, below=0.3cm of glabel] (gtext) {Text};
+  \node[block, fill=lightyellow, right=0.6cm of gtext] (genc) {\text{编码器}};
+  \node[block, fill=bgaccent, right=0.6cm of genc] (gdiff) {\text{扩散模型}};
+  \node[block, fill=lightblue, right=0.6cm of gdiff] (gimg) {Image};
+  \draw[arrow] (gtext) -- (genc);
+  \draw[arrow] (genc) -- (gdiff);
+  \draw[arrow] (gdiff) -- (gimg);
+
+  % Unified path
+  \node[font=\bfseries, color=vocabpurple, below=1.2cm of glabel] (slabel) {\text{统一模型}};
+  \node[block, fill=lightblue, below=0.3cm of slabel] (sinput) {Image/Text};
+  \node[block, fill=lightyellow, right=0.6cm of sinput] (stok) {\text{Token 化}};
+  \node[block, fill=lightpurple, right=0.6cm of stok] (sllm) {\text{统一 LLM}};
+  \node[block, fill=lightblue, right=0.6cm of sllm] (sout) {Image/Text};
+  \draw[arrow] (sinput) -- (stok);
+  \draw[arrow] (stok) -- (sllm);
+  \draw[arrow] (sllm) -- (sout);
+\end{tikzpicture}
+\end{center}
+
+\begin{remark}
+统一模型（如 Meta 的 Chameleon）使用 VQ-VAE 将图像和文本都 token 化为离散序列，然后用同一个自回归 Transformer 处理。这种方法的优势是架构极其简洁——一个模型同时完成理解和生成——但目前在图像生成质量上还无法与专门的扩散模型相比。
+\end{remark}
+
+% ============================================================
+% 习题
+% ============================================================
+
+\section{习题 / \cn{Exercises}}
+
+\begin{exercise}{CLIP 对比学习}{ch14:exer:clip-contrastive}
+在 CLIP 的对比学习中，一个 batch 包含 $N = 32$ 个图文对。
+\begin{enumerate}
+  \item 相似度矩阵的大小是多少？其中有多少个正样本对和负样本对？
+  \item 如果使用 InfoNCE 损失，对于图像 $I_i$，它的分母求和包含多少项？
+  \item 为什么 CLIP 需要大 batch size 才能训练好？提示：考虑负样本的数量。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item 相似度矩阵大小为 $32 \times 32$。正样本对 = $32$（对角线），负样本对 = $32 \times 32 - 32 = 992$。
+  \item 分母包含 $N = 32$ 项（包括正样本本身和 $N - 1 = 31$ 个负样本）。
+  \item 对比学习的效果取决于负样本的多样性。Batch size 越大，每个正样本对比的负样本越多，模型越能学会细粒度的区分。实际训练中 CLIP 使用了 batch size = 32768。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{LLaVA 维度计算}{ch14:exer:llava-dims}
+一个 LLaVA 模型使用 CLIP ViT-L/14（$D_{\text{vis}} = 1024$，patch size = 14）作为视觉编码器，Vicuna-13B（$D = 5120$）作为 LLM。
+\begin{enumerate}
+  \item 输入一张 $336 \times 336$ 的图像，会产生多少个 patch？
+  \item 如果使用线性投影层，其参数量是多少？
+  \item 如果使用两层 MLP 投影（隐藏维度等于 $D$），其参数量是多少？
+  \item 文本 prompt 为 20 个 token，送入 LLM 的序列长度是多少？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item Patch 数 = $\frac{336}{14} \times \frac{336}{14} = 24 \times 24 = 576$
+  \item 线性投影：$1024 \times 5120 + 5120 = 5{,}248{,}000 \approx 5.2\text{M}$
+  \item 两层 MLP：$W_1: 1024 \times 5120 + 5120$，$W_2: 5120 \times 5120 + 5120$ → 总计 $\approx 31.5\text{M}$
+  \item 序列长度 = 576（视觉 token） + 20（文本 token） = 596
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{VQ-VAE 码本大小}{ch14:exer:vqvae-codebook}
+一个 VQ-VAE 模型将 $256 \times 256$ 的图像编码为 $16 \times 16$ 的离散 token 网格，码本大小 $K = 8192$。
+\begin{enumerate}
+  \item 一张图像被编码为多少个离散 token？
+  \item 每个 token 需要多少 bit 来表示？
+  \item 如果将这些 token 送入一个自回归模型，模型的词汇表需要增加多少？
+  \item 与原始像素相比（$256 \times 256 \times 3$，8 bit/channel），压缩率是多少？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item $16 \times 16 = 256$ 个 token
+  \item $\lceil \log_2 8192 \rceil = 13$ bit/token
+  \item 需要增加 $K = 8192$ 个视觉 token 到词汇表中
+  \item 原始：$256 \times 256 \times 3 \times 8 = 1{,}572{,}864$ bit；编码后：$256 \times 13 = 3{,}328$ bit；压缩率 $\approx 473\times$
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{动态分辨率 vs.\ 固定分辨率}{ch14:exer:dynamic-res}
+解释以下问题：
+\begin{enumerate}
+  \item 为什么传统 ViT 必须使用固定大小的输入图像？
+  \item LLaVA-NeXT 的"多区域裁剪"方法如何绕过这一限制？
+  \item Qwen2-VL 使用 2D-RoPE 解决这一问题的原理是什么？
+  \item 比较两种方法的优劣。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item 因为 ViT 使用可学习的绝对位置编码，其数量在训练时固定。如果输入分辨率改变，patch 数量改变，位置编码的维度就不匹配了。
+  \item LLaVA-NeXT 将高分辨率图像切成多个固定大小（如 $224 \times 224$）的区域，每个区域独立通过 CLIP 编码。这样每个区域的 patch 数量不变，位置编码仍然兼容。最后将所有区域的 token 拼接。
+  \item 2D-RoPE 不学习固定的位置嵌入矩阵，而是根据每个 patch 的 (row, column) 坐标动态计算位置编码。由于 RoPE 是一个函数而非查表，它可以处理任意数量的位置。
+  \item 多区域裁剪：实现简单，兼容已有的 CLIP 权重，但会产生大量视觉 token（计算开销大），且区域之间缺乏交互。2D-RoPE：更优雅，token 数量可控，区域之间可以交互，但需要重新训练或微调视觉编码器。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{多模态幻觉分析}{ch14:exer:hallucination}
+一个多模态 LLM 看到一张只有猫的图片，却回答"图片中有一只猫和一只狗在沙发上"。
+\begin{enumerate}
+  \item 这属于什么类型的错误？列举可能的原因。
+  \item 从训练数据角度，如何缓解这类问题？
+  \item 从模型架构角度，有什么可能的改进方向？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item 这是多模态\textbf{幻觉}（hallucination）。原因包括：LLM 在纯文本语料中学到"猫和狗经常一起出现"的统计先验；视觉特征未能精确传达"只有猫"这一信息；投影层对齐不够精确。
+  \item 使用更高质量的视觉指令数据；加入负样本训练（明确告诉模型"图中没有X"）；通过 DPO/RLHF 惩罚产生幻觉的回答。
+  \item 增加视觉 token 数量或分辨率以保留更多细节；引入视觉定位机制（grounding），让模型在回答时指出物体在图中的位置；使用更强的视觉编码器。
+\end{enumerate}
+\end{solution}

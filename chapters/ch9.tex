@@ -1,0 +1,811 @@
+% ============================================================
+% 第9章 其他架构 / Other Architectures
+% Source: Notion notes (Other architectures section)
+% ============================================================
+
+\chapter{Other Architectures / \cn{其他架构}}
+\label{ch9:main}
+
+\begin{examtip}[本章知识要点]
+本章覆盖 Transformer 之外的序列建模架构，以及它们与 Transformer 的对比。这些架构在 LLM 的历史演进和当前前沿研究中都扮演着重要角色。
+\begin{itemize}
+  \item \textbf{Vanilla RNN}：最基本的循环架构，理解隐状态与梯度消失问题
+  \item \textbf{LSTM}：通过门控机制解决梯度消失，理解遗忘门、输入门、输出门与单元状态
+  \item \textbf{RNN vs Transformer}：为什么 Transformer 在处理长距离依赖时更优
+  \item \textbf{State Space Models}：SSM 的连续时间公式、离散化、卷积视角、S4 与 Mamba
+\end{itemize}
+\end{examtip}
+
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch9:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+Recurrent Neural Network (RNN) & 循环神经网络 & 通过隐状态在时间步间传递信息 \\
+Hidden State & 隐状态 & 序列模型在每个时间步维护的内部表示 \\
+Vanishing Gradient & 梯度消失 & 梯度在长序列反向传播中指数衰减 \\
+Exploding Gradient & 梯度爆炸 & 梯度在反向传播中指数增长 \\
+Long Short-Term Memory (LSTM) & 长短期记忆网络 & 通过门控机制缓解梯度消失的 RNN 变体 \\
+Gate & 门控 & 控制信息流动的 sigmoid 激活单元 \\
+Forget Gate & 遗忘门 & 决定从单元状态中遗忘哪些信息 \\
+Input Gate & 输入门 & 决定写入哪些新信息到单元状态 \\
+Output Gate & 输出门 & 决定从单元状态暴露哪些信息作为输出 \\
+Cell State & 单元状态 & LSTM 的长期记忆通道 \\
+Gated Recurrent Unit (GRU) & 门控循环单元 & 简化版 LSTM，使用两个门 \\
+State Space Model (SSM) & 状态空间模型 & 基于连续时间微分方程的序列模型 \\
+Discretization & 离散化 & 将连续时间系统转换为离散时间系统 \\
+Selective Mechanism & 选择性机制 & Mamba 中参数依赖于输入的设计 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{Recurrent Neural Networks / \cn{循环神经网络}}
+\label{ch9:sec:rnn}
+% ============================================================
+
+在 Transformer 出现之前，\vocabterm{Recurrent Neural Network}{循环神经网络}（RNN）是处理序列数据的主流架构。RNN 的核心思想是：维护一个\vocabterm{Hidden State}{隐状态} $h_t$，在每个时间步更新它，从而"记住"之前看过的信息。
+
+\subsection{Vanilla RNN / \cn{原始 RNN}}
+\label{ch9:subsec:vanilla-rnn}
+
+\begin{definition}{Vanilla RNN / 原始循环神经网络}{ch9:def:vanilla-rnn}
+在每个时间步 $t$，RNN 接收当前输入 $x_t \in \R^D$（$D$ 为输入维度）和上一步的隐状态 $h_{t-1} \in \R^H$（$H$ 为隐藏维度），产生新的隐状态 $h_t$：
+\begin{align}
+  h_t &= \tanh(W_x x_t + W_h h_{t-1} + b) \label{ch9:eq:rnn-hidden}\\
+  y_t &= W_{\text{out}} h_t + b_{\text{out}} \label{ch9:eq:rnn-output}
+\end{align}
+其中权重矩阵 $W_x \in \R^{H \times D}$，$W_h \in \R^{H \times H}$，且\textbf{权重在所有时间步之间共享}。
+\end{definition}
+
+\begin{keypoint}
+RNN 的关键特性：\textbf{权重共享}（weight sharing）。无论序列有多长，同一组参数 $(W_x, W_h, b)$ 被反复应用在每个时间步。这使得 RNN 可以处理任意长度的输入序列，但也带来了梯度消失/爆炸的问题。
+\end{keypoint}
+
+% ── TikZ 图1：RNN 展开图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  >=Stealth,
+  cell/.style={rectangle, draw=defblue, thick, fill=lightblue,
+               minimum width=1.8cm, minimum height=1.2cm, rounded corners=3pt},
+  io/.style={rectangle, draw=borderwarm, fill=bgcard,
+             minimum width=1.2cm, minimum height=0.7cm, rounded corners=2pt},
+  arr/.style={->, thick, color=defblue},
+  harr/.style={->, very thick, color=redprimary},
+]
+  % Folded view
+  \node[font=\bfseries\normalsize, color=textmain] at (-3, 2.8) {折叠视图};
+  \node[cell] (fold) at (-3, 1) {RNN};
+  \node[io] (fx) at (-3, -0.8) {$x_t$};
+  \node[io] (fy) at (-3, 2.8-0.2) {};
+  \node at (-3, 2.8-0.2) {$y_t$};
+  \draw[arr] (fx) -- (fold);
+  \draw[arr] (fold) -- (fy);
+  % Self-loop
+  \draw[harr, rounded corners=5pt] (fold.east) -- ++(0.6,0) -- ++(0,1.0)
+    -- ++(-1.2,0) -- ++(0,-1.0) -- (fold.west);
+  \node[font=\scriptsize, color=redprimary] at (-3, 2.3) {$h_t$};
+
+  % Arrow between views
+  \draw[->, ultra thick, color=textmuted] (-1.2, 1) -- node[above, font=\scriptsize] {\text{展开}} (0.5, 1);
+
+  % Unfolded view
+  \node[font=\bfseries\normalsize, color=textmain] at (5.5, 3.8) {展开视图（Unrolled）};
+
+  \foreach \i/\t in {0/t{-}2, 1/t{-}1, 2/t, 3/t{+}1} {
+    \pgfmathsetmacro{\xpos}{2 + \i * 2.8}
+    \node[cell] (c\i) at (\xpos, 1) {RNN};
+    \node[io] (x\i) at (\xpos, -0.8) {$x_{\t}$};
+    \node[io] (y\i) at (\xpos, 2.8) {$y_{\t}$};
+    \draw[arr] (x\i) -- (c\i);
+    \draw[arr] (c\i) -- (y\i);
+  }
+
+  % Horizontal arrows (hidden state flow)
+  \foreach \i/\j in {0/1, 1/2, 2/3} {
+    \draw[harr] (c\i) -- node[above, font=\scriptsize, color=redprimary] {$h$} (c\j);
+  }
+
+  % Initial hidden state
+  \draw[harr, dashed] (0.8, 1) -- node[above, font=\scriptsize, color=redprimary] {$h_0$} (c0);
+
+  % Dots for continuation
+  \node[font=\large, color=textmuted] at (13.5, 1) {$\cdots$};
+\end{tikzpicture}
+\end{center}
+
+\begin{remark}
+\textbf{展开视图}（unrolled view）将 RNN 沿时间维度展开，可以看到每个时间步实际上是同一组权重的重复应用。这使得 RNN 可以被视为一个非常深的前馈网络——只是每一"层"共享相同的参数。
+\end{remark}
+
+\subsection{Vanishing Gradient Problem / \cn{梯度消失问题}}
+\label{ch9:subsec:vanishing-grad}
+
+RNN 的致命弱点是\vocabterm{Vanishing Gradient}{梯度消失}。为了理解它，我们分析梯度的反向传播。
+
+令 $z_t = W_x x_t + W_h h_{t-1} + b$ 为 $\tanh$ 的输入。隐状态 $h_t$ 对前一步 $h_{t-1}$ 的 Jacobian 为：
+
+\begin{equation}
+  \frac{\partial h_t}{\partial h_{t-1}}
+  = \operatorname{diag}\!\bigl(\tanh'(z_t)\bigr)\, W_h
+  \label{ch9:eq:rnn-jacobian}
+\end{equation}
+
+\begin{definition}{梯度消失的根源 / Root Cause of Vanishing Gradients}{ch9:def:vanishing}
+两个因素共同导致梯度消失：
+\begin{enumerate}
+  \item $\tanh'(z) = 1 - \tanh^2(z) \in (0, 1]$：$\tanh$ 的导数\textbf{只能缩小}梯度（最大值为 1，在 $z=0$ 时取到），因此 $\operatorname{diag}(\tanh'(z_t))$ 的每个对角元素都 $\leq 1$。
+  \item $W_h$ 的\textbf{反复应用}：从时间步 $T$ 反向传播到时间步 $1$，需要连乘 $T-1$ 个 $\operatorname{diag}(\tanh'(z_t)) W_h$ 矩阵。如果 $W_h$ 的最大奇异值 $< 1$，梯度将\textbf{指数级衰减}（vanishing）；如果 $> 1$，可能\textbf{指数级增长}（exploding）。
+\end{enumerate}
+\end{definition}
+
+从时间步 $T$ 到时间步 $k$ 的梯度链为：
+
+\begin{equation}
+  \frac{\partial h_T}{\partial h_k}
+  = \prod_{t=k+1}^{T} \operatorname{diag}\!\bigl(\tanh'(z_t)\bigr)\, W_h
+  \label{ch9:eq:grad-chain}
+\end{equation}
+
+当 $T - k$ 很大时，这个连乘积趋向于 $\mathbf{0}$，意味着\textbf{远距离的梯度信号几乎完全消失}。模型无法学习长距离依赖关系。
+
+\begin{warningbox}[梯度消失 vs 梯度爆炸]
+\begin{itemize}
+  \item \textbf{梯度消失}：$\|W_h\|$ 较小 $\Rightarrow$ 梯度指数衰减 $\Rightarrow$ 模型"遗忘"远距离信息。这是 vanilla RNN 的核心困难。
+  \item \textbf{梯度爆炸}：$\|W_h\|$ 较大 $\Rightarrow$ 梯度指数增长 $\Rightarrow$ 训练不稳定。可以通过\textbf{梯度裁剪}（gradient clipping）缓解，但梯度消失没有这么简单的修复方法。
+\end{itemize}
+\end{warningbox}
+
+\begin{example}{RNN 梯度衰减的直观计算}{ch9:ex:grad-decay}
+假设 $W_h$ 的最大奇异值为 $0.9$，且 $\tanh'$ 的平均值约为 $0.7$。从时间步 100 反向传播到时间步 1，梯度的衰减因子约为：
+\[
+  (0.9 \times 0.7)^{99} = 0.63^{99} \approx 10^{-20}
+\]
+这意味着时间步 1 的输入对时间步 100 的损失几乎没有梯度信号——模型完全无法学习这种长距离依赖。
+\end{example}
+
+\begin{solution}
+这个计算说明了为什么 vanilla RNN 在实践中很难处理超过 20--30 步的依赖关系。即使初始梯度很大，经过几十步的连乘后也会衰减到可以忽略不计的水平。LSTM 正是为了解决这个问题而设计的。
+\end{solution}
+
+
+% ============================================================
+\section{LSTM / \cn{长短期记忆网络}}
+\label{ch9:sec:lstm}
+% ============================================================
+
+\vocabterm{Long Short-Term Memory}{长短期记忆网络}（LSTM）通过引入\textbf{门控机制}（gating mechanism）和独立的\vocabterm{Cell State}{单元状态}来解决梯度消失问题。LSTM 的核心洞察是：让信息可以沿着一条"高速公路"（cell state）直接传递，不经过矩阵乘法或非线性激活。
+
+\subsection{LSTM 的门控结构}
+\label{ch9:subsec:lstm-gates}
+
+LSTM 在每个时间步维护两个向量：\textbf{单元状态} $c_t$（长期记忆）和\textbf{隐状态} $h_t$（短期输出）。信息通过三个"门"来控制：
+
+\begin{definition}{LSTM 门控方程 / LSTM Gating Equations}{ch9:def:lstm}
+在每个时间步 $t$，LSTM 接收输入 $x_t$、上一步的隐状态 $h_{t-1}$ 和上一步的单元状态 $c_{t-1}$，按以下步骤更新：
+
+\textbf{1. \vocabterm{Forget Gate}{遗忘门}}——决定从旧的单元状态中\textbf{遗忘}多少信息：
+\begin{equation}
+  f_t = \sigma\bigl(W_f \cdot [h_{t-1},\, x_t] + b_f\bigr)
+  \label{ch9:eq:forget-gate}
+\end{equation}
+
+\textbf{2. \vocabterm{Input Gate}{输入门}}——决定\textbf{写入}多少新信息：
+\begin{equation}
+  i_t = \sigma\bigl(W_i \cdot [h_{t-1},\, x_t] + b_i\bigr)
+  \label{ch9:eq:input-gate}
+\end{equation}
+
+\textbf{3. 候选单元状态}——生成新的候选信息：
+\begin{equation}
+  \tilde{c}_t = \tanh\bigl(W_c \cdot [h_{t-1},\, x_t] + b_c\bigr)
+  \label{ch9:eq:candidate}
+\end{equation}
+
+\textbf{4. 单元状态更新}——旧信息按 $f_t$ 衰减，新信息按 $i_t$ 写入：
+\begin{equation}
+  c_t = f_t \odot c_{t-1} + i_t \odot \tilde{c}_t
+  \label{ch9:eq:cell-update}
+\end{equation}
+
+\textbf{5. \vocabterm{Output Gate}{输出门}}——决定从单元状态中\textbf{暴露}多少信息作为输出：
+\begin{equation}
+  o_t = \sigma\bigl(W_o \cdot [h_{t-1},\, x_t] + b_o\bigr)
+  \label{ch9:eq:output-gate}
+\end{equation}
+
+\textbf{6. 隐状态输出}：
+\begin{equation}
+  h_t = o_t \odot \tanh(c_t)
+  \label{ch9:eq:hidden-output}
+\end{equation}
+
+其中 $\sigma$ 为 sigmoid 函数，$\odot$ 为逐元素乘法。所有门的输出都在 $(0, 1)$ 之间，起到"阀门"的作用。
+\end{definition}
+
+% ── TikZ 图2：LSTM 单元结构图（含门控） ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  >=Stealth,
+  gate/.style={circle, draw=#1, thick, fill=#1!15,
+               minimum size=0.9cm, inner sep=0pt, font=\footnotesize\bfseries},
+  op/.style={circle, draw=textmain, thick, minimum size=0.6cm,
+             inner sep=0pt, font=\small},
+  arr/.style={->, thick, color=textbody},
+  dataarr/.style={->, thick, color=defblue},
+  cellarr/.style={->, very thick, color=redprimary},
+]
+  % ── Cell state highway ──
+  \draw[cellarr, line width=2pt] (-1, 4) -- node[above, font=\footnotesize, color=redprimary]
+    {$c_{t-1}$} (1.5, 4);
+  \draw[cellarr, line width=2pt] (1.5, 4) -- (4.5, 4);
+  \draw[cellarr, line width=2pt] (4.5, 4) -- (7.5, 4);
+  \draw[cellarr, line width=2pt] (7.5, 4) -- node[above, font=\footnotesize, color=redprimary]
+    {$c_t$} (10, 4);
+
+  % ── Forget gate ──
+  \node[gate=exorange] (fg) at (1.5, 2) {$\sigma$};
+  \node[op] (fmul) at (1.5, 4) {$\times$};
+  \draw[arr] (fg) -- (fmul);
+  \node[font=\footnotesize\bfseries, color=exorange, below=2pt] at (fg.south) {\text{遗忘门} $f_t$};
+
+  % ── Input gate ──
+  \node[gate=thmgreen] (ig) at (3.5, 2) {$\sigma$};
+  \node[gate=defblue] (cand) at (4.5, 2) {$\tanh$};
+  \node[op] (imul) at (4, 3) {$\times$};
+  \node[op] (add) at (4.5, 4) {$+$};
+  \draw[arr] (ig) -- (imul);
+  \draw[arr] (cand) -- (imul);
+  \draw[arr] (imul) -- (add);
+  \node[font=\footnotesize\bfseries, color=thmgreen, below=2pt] at (ig.south) {\text{输入门} $i_t$};
+  \node[font=\footnotesize\bfseries, color=defblue, below=2pt] at (cand.south) {$\tilde{c}_t$};
+
+  % ── Output gate ──
+  \node[gate=vocabpurple] (og) at (7, 2) {$\sigma$};
+  \node[op] (otanh) at (7.5, 3.2) {$\tanh$};
+  \node[op] (omul) at (7.5, 1.5) {};
+  \node at (7.5, 1.5) {$\times$};
+  \draw[arr] (7.5, 4) -- (otanh);
+  \draw[arr] (otanh) -- (omul);
+  \draw[arr] (og) -- (omul);
+  \node[font=\footnotesize\bfseries, color=vocabpurple, below=2pt] at (og.south) {\text{输出门} $o_t$};
+
+  % ── Hidden state output ──
+  \draw[dataarr] (omul) -- ++(0, -1) node[below, font=\footnotesize] {$h_t$};
+  \draw[dataarr] (omul) -- ++(2, 0) node[right, font=\footnotesize] {$h_t \to$};
+
+  % ── Inputs ──
+  \node[font=\footnotesize, color=textbody] at (3.5, 0.2) {$[h_{t-1},\, x_t]$};
+  \draw[arr, dashed] (3.5, 0.5) -- (fg);
+  \draw[arr, dashed] (3.5, 0.5) -- (ig);
+  \draw[arr, dashed] (3.5, 0.5) -- (cand);
+  \draw[arr, dashed] (3.5, 0.5) -- (og);
+
+  % ── Previous hidden state ──
+  \draw[dataarr, dashed] (-1, 1.5) -- node[below, font=\footnotesize] {$h_{t-1}$} (1.5, 1.5) -- (fg);
+
+  % ── Legend box ──
+  \node[draw=borderwarm, fill=bgcard, rounded corners=3pt,
+        font=\scriptsize, align=left, anchor=north west]
+    at (9, 4.8) {
+    \textcolor{redprimary}{$\boldsymbol{\longrightarrow}$} \text{单元状态通路}\\
+    \textcolor{exorange}{$\bullet$} \text{遗忘门}\\
+    \textcolor{thmgreen}{$\bullet$} \text{输入门}\\
+    \textcolor{vocabpurple}{$\bullet$} \text{输出门}
+  };
+\end{tikzpicture}
+\end{center}
+
+\subsection{LSTM 如何解决梯度消失}
+\label{ch9:subsec:lstm-gradient}
+
+LSTM 解决梯度消失的关键在于\textbf{单元状态的更新方式}：
+
+\begin{equation}
+  c_t = f_t \odot c_{t-1} + i_t \odot \tilde{c}_t
+  \label{ch9:eq:cell-update-repeat}
+\end{equation}
+
+单元状态 $c_t$ 的梯度回传路径为：
+
+\begin{equation}
+  \frac{\partial c_t}{\partial c_{t-1}} = \operatorname{diag}(f_t)
+  \label{ch9:eq:cell-gradient}
+\end{equation}
+
+\begin{keypoint}
+\textbf{只要遗忘门 $f_t$ 保持在接近 1 的值}，梯度就可以沿着单元状态"高速公路"几乎无损地传播回任意远的时间步。与 vanilla RNN 不同，这条路径上：
+\begin{itemize}
+  \item \textbf{没有}矩阵乘法 $W_h$——只有逐元素乘法
+  \item \textbf{没有}$\tanh$ 等饱和非线性——只有 sigmoid 门值
+  \item 信息的\textbf{添加和删除}只通过门控的逐元素操作完成
+\end{itemize}
+\end{keypoint}
+
+\subsection{单元状态 vs 隐状态}
+\label{ch9:subsec:cell-vs-hidden}
+
+\begin{templatebox}[LSTM 的双轨制]
+LSTM 区分两种状态的设计是其成功的关键：
+\begin{itemize}
+  \item \textbf{单元状态} $c_t$（Cell State）：\textbf{长期记忆通道}。沿着"高速公路"流动，只经历逐元素乘法（遗忘门）和加法（输入门），不经历矩阵乘法或非线性变换。
+  \item \textbf{隐状态} $h_t = o_t \odot \tanh(c_t)$：\textbf{工作输出}。是单元状态的一个"过滤视图"（filtered view），扮演双重角色：
+  \begin{enumerate}
+    \item 作为当前时间步的\textbf{输出}供下游使用
+    \item 作为下一时间步的\textbf{查询}——因为 $t+1$ 时刻的门是从 $h_t$（而非 $c_t$）计算得到的
+  \end{enumerate}
+\end{itemize}
+而 vanilla RNN 试图让\textbf{单一向量}同时承担长期记忆和当前输出的功能，这正是其失败的原因。
+\end{templatebox}
+
+\subsection{GRU / \cn{门控循环单元}}
+\label{ch9:subsec:gru}
+
+\vocabterm{Gated Recurrent Unit}{门控循环单元}（GRU）是 LSTM 的简化版本，将遗忘门和输入门合并为一个\textbf{更新门}（update gate $z_t$），并引入\textbf{重置门}（reset gate $r_t$）。GRU 只有两个门（而非 LSTM 的三个），且不区分单元状态和隐状态，因此参数更少、训练更快，在许多任务上性能与 LSTM 接近。
+
+\begin{remark}
+GRU 的完整方程为：
+\begin{align*}
+z_t &= \sigma(W_z [h_{t-1}, x_t] + b_z) & \text{(更新门)} \\
+r_t &= \sigma(W_r [h_{t-1}, x_t] + b_r) & \text{(重置门)} \\
+\tilde{h}_t &= \tanh(W [r_t \odot h_{t-1}, x_t] + b) & \text{(候选状态)} \\
+h_t &= z_t \odot h_{t-1} + (1 - z_t) \odot \tilde{h}_t & \text{(最终状态)}
+\end{align*}
+重置门 $r_t$ 控制候选状态中保留多少旧信息（$r_t \to 0$ 时忽略历史）。更新门 $z_t$ 同时控制"遗忘旧信息"和"写入新信息"，与 LSTM 中遗忘门和输入门独立控制不同。LSTM 的 $f_t$ 和 $i_t$ 可以\textbf{同时打开}（既保留旧信息又写入新信息），而 GRU 强制二者此消彼长。
+\end{remark}
+
+\begin{exercise}{LSTM 门控分析}{ch9:exer:lstm-gates}
+考虑一个 LSTM 需要记住在 50 个时间步前出现的关键词。
+\begin{enumerate}
+  \item 如果遗忘门在这 50 步中的平均值为 $0.99$，单元状态中该信息保留的比例是多少？
+  \item 如果使用 vanilla RNN（$\tanh'$ 平均值 $0.7$，$\|W_h\| = 0.9$），梯度衰减到原来的多少？
+  \item 解释为什么 LSTM 的"高速公路"设计在这种场景下具有明显优势。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item LSTM 单元状态保留比例：$0.99^{50} \approx 0.605$，即保留约 60\% 的信息。
+  \item Vanilla RNN 梯度衰减：$(0.7 \times 0.9)^{50} = 0.63^{50} \approx 5.6 \times 10^{-11}$，梯度几乎完全消失。
+  \item LSTM 的单元状态更新 $c_t = f_t \odot c_{t-1} + \cdots$ 只涉及逐元素操作，梯度路径上每步只乘以 $f_t \in (0,1)$。只要 $f_t$ 接近 1，信息和梯度都能远距离传播。而 vanilla RNN 的路径上包含 $W_h$ 的矩阵乘法和 $\tanh'$ 的压缩，两者共同导致了指数级衰减。
+\end{enumerate}
+\end{solution}
+
+
+% ============================================================
+\section{RNN vs Transformer / \cn{循环网络与 Transformer 对比}}
+\label{ch9:sec:rnn-vs-transformer}
+% ============================================================
+
+虽然 LSTM 缓解了梯度消失问题，但 RNN 家族（包括 LSTM 和 GRU）在与 Transformer 的竞争中最终落败。理解它们的根本差异对于掌握现代 LLM 架构至关重要。
+
+\subsection{信息传递路径}
+\label{ch9:subsec:info-path}
+
+\begin{definition}{路径长度对比 / Path Length Comparison}{ch9:def:path-length}
+\begin{itemize}
+  \item \textbf{RNN}：从 token $i$ 到 token $j$ 的信息路径长度为 $O(|j - i|)$。信息必须\textbf{依次通过所有中间隐状态}才能到达目标位置。
+  \item \textbf{Transformer（Attention）}：任意两个 token 之间的路径长度为 $O(1)$。每个 token \textbf{直接查看}序列中的每一个其他 token，不依赖中间传递。
+\end{itemize}
+\end{definition}
+
+% ── TikZ 图3：RNN vs Transformer 信息路径对比图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  >=Stealth,
+  tok/.style={rectangle, draw=#1, thick, fill=#1!12,
+              minimum width=1.1cm, minimum height=0.7cm, rounded corners=2pt,
+              font=\footnotesize},
+]
+  % === RNN side ===
+  \node[font=\bfseries\normalsize, color=defblue] at (3.5, 4) {RNN：串行传递};
+
+  \foreach \i/\label in {0/$x_1$, 1/$x_2$, 2/$x_3$, 3/$x_4$, 4/$x_5$} {
+    \pgfmathsetmacro{\xpos}{1 + \i * 1.5}
+    \node[tok=defblue] (r\i) at (\xpos, 2.5) {\label};
+  }
+
+  % Sequential arrows
+  \foreach \i/\j in {0/1, 1/2, 2/3, 3/4} {
+    \draw[->, thick, color=defblue] (r\i) -- (r\j);
+  }
+
+  % Highlight long path from x1 to x5
+  \draw[->, very thick, color=redprimary, decorate,
+        decoration={snake, amplitude=1.5pt, segment length=8pt}]
+    (r0.south) .. controls ++(0,-0.8) and ++(0,-0.8) .. (r4.south);
+  \node[font=\scriptsize, color=redprimary] at (3.5, 1.2) {$x_1 \to x_5$：\text{信息经过 4 步传递}};
+
+  % === Transformer side ===
+  \node[font=\bfseries\normalsize, color=thmgreen] at (11.5, 4) {Transformer：直接连接};
+
+  \foreach \i/\label in {0/$x_1$, 1/$x_2$, 2/$x_3$, 3/$x_4$, 4/$x_5$} {
+    \pgfmathsetmacro{\xpos}{9 + \i * 1.5}
+    \node[tok=thmgreen] (t\i) at (\xpos, 2.5) {\label};
+  }
+
+  % Direct attention connections from x1 to all others
+  \foreach \j in {1, 2, 3, 4} {
+    \draw[->, thick, color=thmgreen!60] (t0.north) .. controls ++(0, 0.5) and ++(0, 0.5) .. (t\j.north);
+  }
+
+  % Highlight direct path
+  \draw[->, very thick, color=redprimary]
+    (t0.south) .. controls ++(0,-0.8) and ++(0,-0.8) .. (t4.south);
+  \node[font=\scriptsize, color=redprimary] at (11.5, 1.2) {$x_1 \to x_5$：\text{直接 $O(1)$ 连接}};
+\end{tikzpicture}
+\end{center}
+
+\subsection{并行化能力}
+
+\begin{keypoint}
+\textbf{训练时}的并行化能力是 Transformer 取代 RNN 的另一个关键因素：
+\begin{itemize}
+  \item \textbf{RNN}：$h_t$ 依赖于 $h_{t-1}$，各时间步\textbf{必须串行计算}。无法利用 GPU 的大规模并行能力。训练时间复杂度 $O(T)$，且无法并行。
+  \item \textbf{Transformer}：Attention 可以\textbf{同时计算所有 token 对之间的关系}。虽然时间复杂度为 $O(T^2)$，但高度可并行化，在 GPU 上实际速度远快于 RNN。
+\end{itemize}
+\end{keypoint}
+
+\begin{remark}
+\textbf{RNN 的一个独特优势}：推理时，RNN 每生成一个 token 只需 $O(1)$ 计算（更新固定大小的隐状态），而 Transformer 需要关注所有之前的 token（KV cache 也在线性增长）。这正是 SSM/Mamba 等新架构试图兼取两者优势的动机。
+\end{remark}
+
+\subsection{综合对比}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{l C{3.5cm} C{3.5cm} C{3.5cm}}
+\toprule
+\tblhdr{特性} & \tblhdr{Vanilla RNN} & \tblhdr{LSTM/GRU} & \tblhdr{Transformer} \\
+\midrule
+长距离依赖 & 极差（梯度消失） & 较好（门控缓解） & 优秀（$O(1)$ 路径） \\
+训练并行化 & 不可并行 & 不可并行 & 高度并行 \\
+训练复杂度 & $O(T)$ 串行 & $O(T)$ 串行 & $O(T^2)$ 并行 \\
+推理复杂度/步 & $O(1)$ & $O(1)$ & $O(T)$（需 KV cache） \\
+参数效率 & 低 & 中等 & 高 \\
+历史表现 & 早期 NLP & 2014--2017 主流 & 2017 至今主流 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{exercise}{RNN 与有限自动机}{ch9:exer:rnn-dfa}
+理论上，ReLU RNN 可以编码任意\vocabterm{Deterministic Finite Automaton}{确定性有限自动机}（DFA）。给定 DFA 的状态集 $Q = \{q_1, \ldots, q_k\}$、字母表 $\Sigma = \{\sigma_1, \ldots, \sigma_m\}$、转移函数 $\delta: Q \times \Sigma \to Q$，说明如何构造 RNN 的权重矩阵 $W_h \in \R^{k \times k}$，$W_x \in \R^{k \times m}$，$b \in \R^k$ 来模拟该 DFA。
+
+\textit{提示：用隐状态的 one-hot 编码表示当前状态。}
+\end{exercise}
+
+\begin{solution}
+隐状态 $h_t \in \R^k$ 用 one-hot 编码表示 DFA 当前所处的状态。输入 $x_t \in \R^m$ 同样用 one-hot 编码表示当前输入符号。
+
+对于每条转移规则 $\delta(q_i, \sigma_l) = q_j$，设置：
+\begin{itemize}
+  \item $(W_h)_{ji} = 1$：当前处于状态 $q_i$ 时，对目标状态 $q_j$ 有贡献
+  \item $(W_x)_{jl} = 1$：当前输入为 $\sigma_l$ 时，对目标状态 $q_j$ 有贡献
+  \item $b_j = -1$：偏置设为 $-1$
+\end{itemize}
+
+这样，$\text{ReLU}(W_h h_{t-1} + W_x x_t + b)$ 在正确的目标状态位置产生值 $1$（因为 $1 + 1 - 1 = 1 > 0$），在其他位置产生 $0$（因为至多只有一个加 1，$1 - 1 = 0$ 或 $0 + 0 - 1 < 0$）。结果是一个 one-hot 向量，正好编码了 DFA 的下一个状态。
+\end{solution}
+
+
+% ============================================================
+\section{State Space Models / \cn{状态空间模型}}
+\label{ch9:sec:ssm}
+% ============================================================
+
+\vocabterm{State Space Model}{状态空间模型}（SSM）是近年来最受关注的非 Transformer 序列建模架构。SSM 试图兼取 RNN 的 $O(1)$ 推理复杂度和 Transformer 的并行训练能力——在训练时可以并行计算，推理时保持常数时间复杂度。
+
+\subsection{连续时间公式 / Continuous-Time Formulation}
+\label{ch9:subsec:ssm-continuous}
+
+SSM 源于控制论中的\textbf{线性时不变}（Linear Time-Invariant, LTI）系统。其连续时间形式为一个一阶常微分方程：
+
+\begin{definition}{连续时间 SSM / Continuous-Time SSM}{ch9:def:ssm-continuous}
+给定 1-D 输入信号 $u(t) \in \R$，SSM 维护一个 $N$-D 隐状态 $x(t) \in \R^N$，并产生 1-D 输出 $y(t) \in \R$：
+\begin{align}
+  x'(t) &= A\, x(t) + B\, u(t) \label{ch9:eq:ssm-state}\\
+  y(t) &= C\, x(t) + D\, u(t) \label{ch9:eq:ssm-output}
+\end{align}
+其中 $A \in \R^{N \times N}$ 为状态转移矩阵，$B \in \R^{N \times 1}$ 为输入矩阵，$C \in \R^{1 \times N}$ 为输出矩阵，$D \in \R$ 为直传项（通常忽略或设为 0）。
+\end{definition}
+
+% ── TikZ 图4：SSM 状态空间示意图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  >=Stealth,
+  block/.style={rectangle, draw=#1, thick, fill=#1!12,
+                minimum width=2.2cm, minimum height=1.2cm, rounded corners=4pt},
+  arr/.style={->, thick, color=textbody},
+]
+  % Input
+  \node[font=\normalsize, color=textmain] (u) at (0, 0) {$u(t)$};
+
+  % State block
+  \node[block=defblue] (state) at (4, 0) {
+    \begin{tabular}{c}
+      \text{隐状态} $x(t)$ \\
+      \footnotesize $x'(t) = Ax(t) + Bu(t)$
+    \end{tabular}
+  };
+
+  % Output
+  \node[font=\normalsize, color=textmain] (y) at (8, 0) {$y(t)$};
+
+  % Arrows
+  \draw[arr] (u) -- node[above, font=\footnotesize] {$B$} (state);
+  \draw[arr] (state) -- node[above, font=\footnotesize] {$C$} (y);
+
+  % Self-loop for A
+  \draw[arr, color=redprimary, rounded corners=4pt]
+    (state.north) -- ++(0, 0.8) -| node[above, font=\footnotesize, color=redprimary, pos=0.25] {$A$} (state.north);
+
+  % Direct path D
+  \draw[arr, dashed, color=textmuted]
+    (u.south) -- ++(0, -0.8) -| node[below, font=\footnotesize, color=textmuted, pos=0.25] {$D$\text{（直传项）}} (y.south);
+
+  % Annotations
+  \node[font=\scriptsize, color=defblue, align=center] at (4, -1.6)
+    {$A \in \R^{N \times N}$: \text{状态动态}\\
+     $B \in \R^{N \times 1}$: \text{输入映射}\\
+     $C \in \R^{1 \times N}$: \text{输出映射}};
+\end{tikzpicture}
+\end{center}
+
+\subsection{离散化 / Discretization}
+\label{ch9:subsec:discretization}
+
+连续时间公式无法直接用于离散的 token 序列。我们需要\vocabterm{Discretization}{离散化}——将微分方程转换为差分方程，引入一个步长参数 $\Delta$。
+
+\begin{definition}{离散化 SSM / Discretized SSM}{ch9:def:ssm-discrete}
+通过零阶保持（Zero-Order Hold, ZOH）离散化，连续时间 SSM 变为：
+\begin{align}
+  \bar{A} &= \exp(\Delta A) \label{ch9:eq:disc-A}\\
+  \bar{B} &= (\Delta A)^{-1}(\exp(\Delta A) - I) \cdot \Delta B \label{ch9:eq:disc-B}\\[0.5em]
+  x_k &= \bar{A}\, x_{k-1} + \bar{B}\, u_k \label{ch9:eq:ssm-recurrence}\\
+  y_k &= C\, x_k \label{ch9:eq:ssm-disc-output}
+\end{align}
+其中 $\Delta > 0$ 是时间步长，$\bar{A}$ 和 $\bar{B}$ 是离散化后的参数。
+\end{definition}
+
+\begin{remark}
+离散化后的递推公式 $x_k = \bar{A}\, x_{k-1} + \bar{B}\, u_k$ 形式上就是一个线性 RNN——没有非线性激活函数。这使得 SSM 既可以像 RNN 一样递推计算，也可以通过卷积视角实现并行化。参数 $\Delta$ 控制了模型对连续信号的"采样分辨率"。
+\end{remark}
+
+\subsection{卷积视角 / Convolutional View}
+\label{ch9:subsec:convolution}
+
+SSM 的一个关键洞察：如果 $(A, B, C)$ 是固定的（时不变），展开递推公式可以得到一个\textbf{全局卷积}。
+
+设 $x_0 = 0$，展开递推：
+\begin{align}
+  x_1 &= \bar{B}\, u_1 \notag\\
+  x_2 &= \bar{A}\bar{B}\, u_1 + \bar{B}\, u_2 \notag\\
+  x_k &= \sum_{j=1}^{k} \bar{A}^{k-j}\, \bar{B}\, u_j \notag
+\end{align}
+
+输出 $y_k = C\, x_k = \sum_{j=1}^{k} C\, \bar{A}^{k-j}\, \bar{B}\, u_j$。定义卷积核：
+
+\begin{equation}
+  \bar{K}_i = C\, \bar{A}^i\, \bar{B}, \quad i = 0, 1, \ldots, T-1
+  \label{ch9:eq:ssm-kernel}
+\end{equation}
+
+则整个序列的输出可以写成\textbf{因果卷积}：
+
+\begin{equation}
+  y = \bar{K} * u
+  \label{ch9:eq:ssm-conv}
+\end{equation}
+
+\begin{keypoint}
+SSM 的\textbf{双重计算模式}是其核心优势：
+\begin{itemize}
+  \item \textbf{训练时}（卷积模式）：预计算卷积核 $\bar{K}$，然后用 FFT 在 $O(T \log T)$ 时间内完成卷积。\textbf{高度并行}。
+  \item \textbf{推理时}（递推模式）：像 RNN 一样逐步更新 $x_k = \bar{A}\, x_{k-1} + \bar{B}\, u_k$，每步 $O(1)$ 时间。\textbf{常数内存}。
+\end{itemize}
+这正是 RNN 和 Transformer 各自优势的结合。
+\end{keypoint}
+
+\begin{remark}
+卷积核 $\bar{K}$ 的长度等于序列长度 $T$，因此 SSM 天然具备\textbf{全局感受野}——与固定窗口的 CNN 不同，它可以捕捉任意距离的依赖关系。卷积核中第 $i$ 个元素 $\bar{K}_i = C \bar{A}^i \bar{B}$ 的大小由 $\bar{A}$ 的特征值决定——特征值模接近 1 意味着长程记忆，远小于 1 意味着快速遗忘。
+\end{remark}
+
+\subsection{S4：Structured State Space for Sequences}
+\label{ch9:subsec:s4}
+
+S4（Structured State Spaces for Sequences）是第一个让 SSM 在实际长序列任务上取得强性能的模型。S4 的核心贡献是提出了对矩阵 $A$ 的\textbf{特殊结构化初始化}（HiPPO 矩阵），使得隐状态能够高效地压缩和记忆长序列历史。
+
+\begin{remark}
+S4 的关键挑战在于如何高效计算 $\bar{K}_i = C \bar{A}^i \bar{B}$。朴素计算需要 $O(N^2 T)$ 时间（$N$ 为隐状态维度，$T$ 为序列长度）。S4 通过将 $A$ 限制为特殊结构（对角 + 低秩），结合生成函数的技巧，将计算复杂度降至 $\tilde{O}(N + T)$。
+\end{remark}
+
+\subsection{Mamba：选择性状态空间模型}
+\label{ch9:subsec:mamba}
+
+S4 等经典 SSM 是\textbf{线性时不变}（LTI）的：矩阵 $A$、$B$、$C$ 对所有输入都相同。这意味着模型\textbf{无法根据输入内容选择性地关注或忽略信息}——它对每个 token 一视同仁。
+
+Mamba 的核心创新是引入\vocabterm{Selective Mechanism}{选择性机制}：让部分 SSM 参数\textbf{依赖于输入}。
+
+\begin{definition}{Mamba 选择性机制 / Mamba Selective Mechanism}{ch9:def:mamba}
+Mamba 将原本固定的参数 $B$、$C$ 和步长 $\Delta$ 变为输入的函数：
+\begin{align}
+  B_k &= f_B(u_k) \label{ch9:eq:mamba-B}\\
+  C_k &= f_C(u_k) \label{ch9:eq:mamba-C}\\
+  \Delta_k &= f_\Delta(u_k) \label{ch9:eq:mamba-delta}
+\end{align}
+其中 $f_B$、$f_C$、$f_\Delta$ 是可学习的线性投影。这使得模型可以：
+\begin{itemize}
+  \item 通过 $B_k$ \textbf{选择性地写入}信息——决定哪些输入值得记录到状态中
+  \item 通过 $C_k$ \textbf{选择性地读取}状态——决定从状态中提取哪些信息
+  \item 通过 $\Delta_k$ \textbf{控制时间尺度}——决定对当前输入的"关注程度"
+\end{itemize}
+\end{definition}
+
+% ── TikZ 图5：Mamba 选择性机制图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  >=Stealth,
+  block/.style={rectangle, draw=#1, thick, fill=#1!12,
+                minimum width=2cm, minimum height=0.9cm, rounded corners=3pt,
+                font=\footnotesize},
+  arr/.style={->, thick, color=textbody},
+  selarr/.style={->, thick, color=redprimary, dashed},
+]
+  % Input sequence
+  \foreach \i/\label in {0/$u_1$, 1/$u_2$, 2/$u_3$, 3/$u_4$} {
+    \pgfmathsetmacro{\xpos}{1 + \i * 3}
+    \node[block=defblue] (u\i) at (\xpos, 0) {\label};
+  }
+
+  % State blocks
+  \foreach \i in {0, 1, 2, 3} {
+    \pgfmathsetmacro{\xpos}{1 + \i * 3}
+    \node[block=thmgreen] (x\i) at (\xpos, 2.5) {$x_{\the\numexpr\i+1\relax}$};
+  }
+
+  % Projection blocks (selective parameters)
+  \foreach \i in {0, 1, 2, 3} {
+    \pgfmathsetmacro{\xpos}{1 + \i * 3}
+    \node[block=exorange, minimum width=1.6cm, minimum height=0.6cm] (p\i) at (\xpos, 1.2) {$B_k, C_k, \Delta_k$};
+  }
+
+  % Input to projection
+  \foreach \i in {0, 1, 2, 3} {
+    \draw[selarr] (u\i) -- (p\i);
+  }
+
+  % Projection to state (B controls input)
+  \foreach \i in {0, 1, 2, 3} {
+    \draw[arr] (p\i) -- (x\i);
+    \draw[arr] (u\i.north west) .. controls +(-0.3, 0.8) .. (x\i.south west);
+  }
+
+  % State transitions (A is fixed)
+  \foreach \i/\j in {0/1, 1/2, 2/3} {
+    \draw[arr, color=redprimary, very thick] (x\i) -- node[above, font=\scriptsize, color=redprimary] {$\bar{A}$} (x\j);
+  }
+
+  % Output
+  \foreach \i in {0, 1, 2, 3} {
+    \pgfmathsetmacro{\xpos}{1 + \i * 3}
+    \node[font=\footnotesize, color=textmain] (y\i) at (\xpos, 3.8) {$y_{\the\numexpr\i+1\relax}$};
+    \draw[arr] (x\i) -- (y\i);
+  }
+
+  % Annotations
+  \node[draw=borderwarm, fill=bgcard, rounded corners=3pt,
+        font=\scriptsize, align=left, anchor=north west] at (0, -1) {
+    \textcolor{redprimary}{\textbf{选择性}}：$B_k$, $C_k$, $\Delta_k$ \text{随输入变化}\\
+    \textcolor{redprimary}{$\boldsymbol{\longrightarrow}$} $\bar{A}$\text{（状态转移）仍然固定}\\
+    \textcolor{exorange}{$\bullet$} \text{每个 token 产生自己的参数}
+  };
+
+  % Title
+  \node[font=\bfseries\normalsize, color=redprimary] at (5.5, 4.8)
+    {Mamba：\text{输入驱动的选择性 SSM}};
+\end{tikzpicture}
+\end{center}
+
+\begin{warningbox}[选择性的代价]
+引入输入依赖的参数后，$B_k$、$C_k$、$\Delta_k$ 在不同时间步取不同的值，这意味着 SSM \textbf{不再是线性时不变的}——卷积视角不再适用。Mamba 因此无法使用 FFT 加速训练，而是通过精心设计的\textbf{硬件感知并行扫描}（hardware-aware parallel scan）算法在 GPU 上高效实现。
+\end{warningbox}
+
+\subsection{SSM 家族的计算复杂度对比}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{l C{3cm} C{3cm} C{3cm}}
+\toprule
+\tblhdr{模型} & \tblhdr{训练复杂度} & \tblhdr{推理复杂度/步} & \tblhdr{输入依赖参数} \\
+\midrule
+RNN (LSTM) & $O(T)$ 串行 & $O(1)$ & 否 \\
+Transformer & $O(T^2)$ 并行 & $O(T)$ & 是（QKV） \\
+S4 (LTI SSM) & $O(T \log T)$ 并行 & $O(1)$ & 否 \\
+Mamba (Selective SSM) & $O(T)$ 并行 & $O(1)$ & 是（$B, C, \Delta$） \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{example}{SSM 递推计算}{ch9:ex:ssm-recurrence}
+考虑一个简化的 1-D SSM，其中 $\bar{A} = 0.9$，$\bar{B} = 0.5$，$C = 1.0$，输入序列 $u = [1, 0, 0, 0, 2]$。计算隐状态和输出序列。
+\end{example}
+
+\begin{solution}
+初始状态 $x_0 = 0$，按递推公式 $x_k = \bar{A}\, x_{k-1} + \bar{B}\, u_k$：
+\begin{align*}
+  x_1 &= 0.9 \times 0 + 0.5 \times 1 = 0.5 \\
+  x_2 &= 0.9 \times 0.5 + 0.5 \times 0 = 0.45 \\
+  x_3 &= 0.9 \times 0.45 + 0.5 \times 0 = 0.405 \\
+  x_4 &= 0.9 \times 0.405 + 0.5 \times 0 = 0.3645 \\
+  x_5 &= 0.9 \times 0.3645 + 0.5 \times 2 = 1.328
+\end{align*}
+输出序列 $y_k = C \cdot x_k = x_k$，即 $y = [0.5,\; 0.45,\; 0.405,\; 0.3645,\; 1.328]$。
+
+观察：$u_1 = 1$ 的影响随时间以 $0.9^k$ 指数衰减，但始终存在。$\bar{A}$ 越接近 1，信息保留越久。这正是 SSM 中 $\Delta$ 参数的作用——通过控制 $\bar{A} = \exp(\Delta A)$ 来调节信息的保留时长。
+\end{solution}
+
+\begin{exercise}{Mamba 选择性机制分析}{ch9:exer:mamba-selective}
+在 Mamba 中，$\Delta_k$ 控制离散化步长。考虑两种极端情况：
+\begin{enumerate}
+  \item 当 $\Delta_k \to 0$ 时，$\bar{A} = \exp(\Delta A) \to I$，$\bar{B} \to \mathbf{0}$。模型对输入 $u_k$ 做了什么？
+  \item 当 $\Delta_k \to \infty$ 时，$\bar{A} \to \mathbf{0}$（假设 $A$ 的特征值有负实部），$\bar{B}$ 增大。模型对输入 $u_k$ 做了什么？
+  \item 解释为什么让 $\Delta_k$ 依赖于输入是有意义的。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+  \item $\Delta_k \to 0$：$\bar{A} \to I$ 意味着 $x_k \approx x_{k-1}$——状态几乎不变。$\bar{B} \to \mathbf{0}$ 意味着当前输入 $u_k$ 被\textbf{忽略}。模型"跳过"了这个 token，保持记忆不变。
+  \item $\Delta_k \to \infty$：$\bar{A} \to \mathbf{0}$ 意味着旧的状态被完全"遗忘"。$\bar{B}$ 增大意味着当前输入被\textbf{强力写入}状态。模型"重置"了记忆，完全关注当前 token。
+  \item 让 $\Delta_k$ 依赖于输入，使模型能够\textbf{内容感知地}决定关注程度——对重要 token 增大 $\Delta$（强力写入），对不重要的 token 减小 $\Delta$（跳过）。这类似于 Transformer 中 attention 权重的作用，但以更参数高效的方式实现。
+\end{enumerate}
+\end{solution}
+
+
+% ============================================================
+\section{Architecture Evolution / \cn{架构演进与展望}}
+\label{ch9:sec:evolution}
+% ============================================================
+
+回顾序列建模架构的发展脉络，可以看到一条清晰的演进路线：
+
+\begin{templatebox}[架构演进时间线]
+\begin{enumerate}
+  \item \textbf{1990s -- Vanilla RNN}：首次实现序列建模，但梯度消失限制了实际应用。
+  \item \textbf{1997 -- LSTM}：Hochreiter \& Schmidhuber 提出门控机制，解决了梯度消失，成为 NLP 主流架构长达 20 年。
+  \item \textbf{2014 -- GRU}：Cho 等人简化 LSTM 为两个门，参数更少、训练更快。
+  \item \textbf{2017 -- Transformer}：Vaswani 等人提出自注意力机制，$O(1)$ 路径长度 + 高并行性，彻底取代 RNN 成为新主流。
+  \item \textbf{2021 -- S4}：Gu 等人提出结构化状态空间模型，兼具并行训练和 $O(1)$ 推理。
+  \item \textbf{2023 -- Mamba}：Gu \& Dao 引入选择性机制，使 SSM 具备内容感知能力，在多项任务上匹配 Transformer 性能。
+\end{enumerate}
+\end{templatebox}
+
+\begin{remark}
+每一代架构的演进都遵循着相似的模式：\textbf{识别瓶颈} $\to$ \textbf{引入新的计算原语} $\to$ \textbf{实现效率与表达力的新平衡}。RNN 的瓶颈是梯度消失，LSTM 用门控解决；LSTM 的瓶颈是串行计算，Transformer 用并行注意力解决；Transformer 的瓶颈是 $O(T^2)$ 注意力成本，SSM/Mamba 用状态空间递推解决。理解这些设计动机比记住具体公式更重要。
+\end{remark}
+
+
+% ============================================================
+\section{Chapter Summary / \cn{本章总结}}
+\label{ch9:sec:summary}
+% ============================================================
+
+\begin{keypoint}
+序列建模架构的选择本质上是在\textbf{表达力}、\textbf{训练效率}和\textbf{推理效率}三个维度之间做权衡。没有一种架构在所有维度上都是最优的——Transformer 在表达力和训练效率上领先，但推理成本高；SSM 在推理效率上优越，但表达力（尤其是精确回忆长距离信息的能力）仍在追赶。混合架构（如 Jamba 结合 Transformer 和 Mamba 层）可能是未来的方向。
+\end{keypoint}
+
+\begin{examtip}[本章核心知识点]
+\begin{enumerate}
+  \item \textbf{Vanilla RNN}：通过共享权重的隐状态 $h_t = \tanh(W_x x_t + W_h h_{t-1} + b)$ 处理序列，但 $\tanh'$ 的压缩效应和 $W_h$ 的连乘导致梯度消失，无法学习长距离依赖。
+  \item \textbf{LSTM}：引入三个门（遗忘、输入、输出）和独立的单元状态 $c_t$。单元状态的"高速公路"只涉及逐元素操作，避免了矩阵乘法带来的梯度消失。关键公式：$c_t = f_t \odot c_{t-1} + i_t \odot \tilde{c}_t$。
+  \item \textbf{RNN vs Transformer}：Transformer 的 $O(1)$ 注意力路径、高并行化能力使其全面优于 RNN，但 RNN 的 $O(1)$ 推理成本仍有吸引力。
+  \item \textbf{SSM}：基于微分方程 $x'(t) = Ax(t) + Bu(t)$ 的序列模型，离散化后兼具卷积视角（并行训练）和递推视角（$O(1)$ 推理）。
+  \item \textbf{Mamba}：通过让 $B_k$、$C_k$、$\Delta_k$ 依赖于输入，实现\textbf{选择性}状态更新，牺牲卷积并行性换取内容感知能力，使用硬件感知并行扫描实现高效训练。
+\end{enumerate}
+\end{examtip}

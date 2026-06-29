@@ -1,0 +1,1262 @@
+\chapter{Parallel Training / \cn{并行训练}}
+\label{ch:parallel-training}
+
+% ── 本章要点 ──
+\begin{examtip}[本章知识要点]
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{节} & \textbf{内容} \\
+\midrule
+\S\ref{sec:ch12-collectives} 集合通信 & Broadcast, Scatter, Gather, All-Reduce, All-Gather, Reduce-Scatter, Ring All-Reduce \\
+\S\ref{sec:ch12-data-parallel} 数据并行 & DDP, ZeRO Stage 1/2/3 (FSDP) \\
+\S\ref{sec:ch12-pipeline} 流水线并行 & 层间切分, Pipeline Bubble, Micro-batching \\
+\S\ref{sec:ch12-tensor} 张量并行 & Column Parallel, Row Parallel, MLP-TP, Attention-TP \\
+\bottomrule
+\end{tabularx}
+\end{examtip}
+
+% ── 词汇表 ──
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch12:vocab}
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{English} & \textbf{中文} & \textbf{首次出现} \\
+\midrule
+data parallelism & 数据并行 & \S\ref{sec:ch12-data-parallel} \\
+model parallelism & 模型并行 & \S\ref{sec:ch12-pipeline} \\
+tensor parallelism & 张量并行 & \S\ref{sec:ch12-tensor} \\
+pipeline parallelism & 流水线并行 & \S\ref{sec:ch12-pipeline} \\
+sequence parallelism & 序列并行 & \S\ref{sec:ch12-collectives} \\
+expert parallelism & 专家并行 & \S\ref{sec:ch12-collectives} \\
+collective communication & 集合通信 & \S\ref{sec:ch12-collectives} \\
+broadcast & 广播 & \S\ref{sec:ch12-collectives} \\
+all-reduce & 全规约 & \S\ref{sec:ch12-collectives} \\
+all-gather & 全收集 & \S\ref{sec:ch12-collectives} \\
+reduce-scatter & 规约分散 & \S\ref{sec:ch12-collectives} \\
+ring all-reduce & 环形全规约 & \S\ref{sec:ch12-ring} \\
+strong scaling & 强缩放 & \S\ref{sec:ch12-collectives} \\
+column parallel & 列并行 & \S\ref{sec:ch12-tensor} \\
+row parallel & 行并行 & \S\ref{sec:ch12-tensor} \\
+pipeline bubble & 流水线气泡 & \S\ref{sec:ch12-pipeline} \\
+micro-batch & 微批次 & \S\ref{sec:ch12-pipeline} \\
+ZeRO & 零冗余优化器 & \S\ref{sec:ch12-zero} \\
+FSDP & 完全分片数据并行 & \S\ref{sec:ch12-zero} \\
+\bottomrule
+\end{tabularx}
+\end{vocab}
+
+
+在训练大语言模型时，单个 GPU 的算力和内存远不足以应对万亿参数级别的模型。现代 LLM 训练必须在数千乃至上万张 GPU 上\textbf{并行化}。本章介绍并行训练的核心技术：从底层的集合通信原语，到数据并行、流水线并行和张量并行三大范式。
+
+\begin{keypoint}
+\vocabterm{Data parallelism}{数据并行}将批次数据拆分到多个设备上，而\vocabterm{model parallelism}{模型并行}将单个前向传播的计算拆分到多个设备上。DP 扩展吞吐量，TP/PP 扩展模型显存，SP 扩展激活值显存。
+\end{keypoint}
+
+\begin{definition}{5D Parallelism / 五维并行}{ch12:def:5d}
+现代 LLM 训练通常组合使用以下五种并行策略：
+\begin{enumerate}
+    \item \vocabterm{Data Parallelism}{数据并行}~(DP)：将一个 batch 的数据拆分到不同设备
+    \item \vocabterm{Tensor Parallelism}{张量并行}~(TP)：将单个权重矩阵拆分到不同设备
+    \item \vocabterm{Pipeline Parallelism}{流水线并行}~(PP)：将不同层/阶段分配到不同设备
+    \item \vocabterm{Sequence Parallelism}{序列并行}~(SP)：将输入序列长度拆分到不同设备
+    \item \vocabterm{Expert Parallelism}{专家并行}~(EP)：将 MoE 模型中不同专家分配到不同设备
+\end{enumerate}
+\end{definition}
+
+\begin{definition}{Strong Scaling / 强缩放}{ch12:def:strong-scaling}
+\vocabterm{Strong scaling}{强缩放}是指增加训练所用的芯片数量能带来\textbf{等比例的吞吐量提升}（FLOPs/second）。理想的强缩放意味着 $2\times$ 的 GPU 带来 $2\times$ 的训练速度。实际中，通信开销会使缩放效率低于线性。
+\end{definition}
+
+
+% ============================================================
+\section{Collective Communication / \cn{集合通信操作}}
+\label{sec:ch12-collectives}
+% ============================================================
+
+在多 GPU 并行训练中，设备之间需要频繁交换数据。这些数据交换模式被抽象为\vocabterm{collective communication}{集合通信}操作。理解这些原语是理解所有并行策略的基础。
+
+\subsection{基本集合操作}
+
+\begin{definition}{Core Collective Operations / 核心集合通信操作}{ch12:def:collectives}
+集合通信操作是多 GPU 训练中设备间数据交换的基本原语。每种操作定义了一种特定的数据流模式：
+\begin{itemize}
+    \item \vocabterm{Broadcast}{广播}：一个 GPU 拥有数据，将相同副本发送给所有其他 GPU（一对多，相同数据）
+    \item \vocabterm{Scatter}{散射}：一个 GPU 拥有数据，将不同部分发送给不同 GPU（一对多，不同数据）
+    \item \vocabterm{Gather}{收集}：每个 GPU 有一部分数据，一个 GPU 收集所有部分（多对一）
+    \item \vocabterm{All-Gather}{全收集}：每个 GPU 有一部分数据，每个 GPU 都获得完整数据（多对多，拼接）
+    \item \vocabterm{Reduce}{规约}：每个 GPU 有未规约数据，通过归并操作（如求和）合并到一个 GPU（多对一，运算）
+    \item \vocabterm{Reduce-Scatter}{规约分散}：每个 GPU 有未规约数据，归并后结果分片到各 GPU（运算+分片）
+    \item \vocabterm{All-Reduce}{全规约}：每个 GPU 有未规约数据，归并后每个 GPU 都获得完整结果（运算+复制）
+\end{itemize}
+\end{definition}
+
+% ── TikZ 图 1：集合通信操作全景 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    gpu/.style={rectangle, rounded corners=3pt, draw=#1, fill=#1!15, minimum width=1.1cm, minimum height=0.7cm, font=\scriptsize\bfseries, text=textmain},
+    gpu/.default=defblue,
+    data/.style={rectangle, rounded corners=2pt, fill=#1!25, minimum width=0.6cm, minimum height=0.4cm, font=\tiny, text=textmain},
+    data/.default=defblue,
+    opname/.style={font=\small\bfseries, color=redprimary},
+    arrow/.style={-Stealth, thick, draw=textmuted!60},
+    sep/.style={draw=borderwarm, dashed}
+]
+
+% ── Broadcast ──
+\node[opname] at (-5.5, 3.5) {Broadcast};
+% Before
+\node[gpu] (b0) at (-7, 2.5) {GPU 0};
+\node[gpu=textmuted] (b1) at (-5.5, 2.5) {GPU 1};
+\node[gpu=textmuted] (b2) at (-4, 2.5) {GPU 2};
+\node[data=redprimary] at (-7, 2.0) {A};
+% After
+\node[gpu] (b0a) at (-7, 1.0) {GPU 0};
+\node[gpu] (b1a) at (-5.5, 1.0) {GPU 1};
+\node[gpu] (b2a) at (-4, 1.0) {GPU 2};
+\node[data=redprimary] at (-7, 0.5) {A};
+\node[data=redprimary] at (-5.5, 0.5) {A};
+\node[data=redprimary] at (-4, 0.5) {A};
+\draw[arrow] (-5.5, 2.0) -- (-5.5, 1.4);
+
+% ── Scatter ──
+\node[opname] at (0, 3.5) {Scatter};
+\node[gpu] (s0) at (-1.5, 2.5) {GPU 0};
+\node[gpu=textmuted] (s1) at (0, 2.5) {GPU 1};
+\node[gpu=textmuted] (s2) at (1.5, 2.5) {GPU 2};
+\node[data=defblue] at (-1.8, 2.0) {$a_0$};
+\node[data=thmgreen] at (-1.5, 2.0) {$a_1$};
+\node[data=exorange] at (-1.2, 2.0) {$a_2$};
+% After
+\node[gpu] (s0a) at (-1.5, 1.0) {GPU 0};
+\node[gpu] (s1a) at (0, 1.0) {GPU 1};
+\node[gpu] (s2a) at (1.5, 1.0) {GPU 2};
+\node[data=defblue] at (-1.5, 0.5) {$a_0$};
+\node[data=thmgreen] at (0, 0.5) {$a_1$};
+\node[data=exorange] at (1.5, 0.5) {$a_2$};
+\draw[arrow] (0, 2.0) -- (0, 1.4);
+
+% ── Gather ──
+\node[opname] at (5.5, 3.5) {Gather};
+\node[gpu] (g0) at (4, 2.5) {GPU 0};
+\node[gpu] (g1) at (5.5, 2.5) {GPU 1};
+\node[gpu] (g2) at (7, 2.5) {GPU 2};
+\node[data=defblue] at (4, 2.0) {$a_0$};
+\node[data=thmgreen] at (5.5, 2.0) {$a_1$};
+\node[data=exorange] at (7, 2.0) {$a_2$};
+% After
+\node[gpu] (g0a) at (4, 1.0) {GPU 0};
+\node[gpu=textmuted] (g1a) at (5.5, 1.0) {GPU 1};
+\node[gpu=textmuted] (g2a) at (7, 1.0) {GPU 2};
+\node[data=defblue] at (3.7, 0.5) {$a_0$};
+\node[data=thmgreen] at (4.0, 0.5) {$a_1$};
+\node[data=exorange] at (4.3, 0.5) {$a_2$};
+\draw[arrow] (5.5, 2.0) -- (5.5, 1.4);
+
+% ── All-Reduce ──
+\node[opname] at (-5.5, -1.0) {All-Reduce};
+\node[gpu] (ar0) at (-7, -2.0) {GPU 0};
+\node[gpu] (ar1) at (-5.5, -2.0) {GPU 1};
+\node[gpu] (ar2) at (-4, -2.0) {GPU 2};
+\node[data=defblue] at (-7, -2.5) {$g_0$};
+\node[data=thmgreen] at (-5.5, -2.5) {$g_1$};
+\node[data=exorange] at (-4, -2.5) {$g_2$};
+% After
+\node[gpu] (ar0a) at (-7, -3.5) {GPU 0};
+\node[gpu] (ar1a) at (-5.5, -3.5) {GPU 1};
+\node[gpu] (ar2a) at (-4, -3.5) {GPU 2};
+\node[data=redprimary] at (-7, -4.0) {$\Sigma g$};
+\node[data=redprimary] at (-5.5, -4.0) {$\Sigma g$};
+\node[data=redprimary] at (-4, -4.0) {$\Sigma g$};
+\draw[arrow] (-5.5, -2.8) -- (-5.5, -3.2);
+
+% ── All-Gather ──
+\node[opname] at (0, -1.0) {All-Gather};
+\node[gpu] (ag0) at (-1.5, -2.0) {GPU 0};
+\node[gpu] (ag1) at (0, -2.0) {GPU 1};
+\node[gpu] (ag2) at (1.5, -2.0) {GPU 2};
+\node[data=defblue] at (-1.5, -2.5) {$a_0$};
+\node[data=thmgreen] at (0, -2.5) {$a_1$};
+\node[data=exorange] at (1.5, -2.5) {$a_2$};
+% After
+\node[gpu] (ag0a) at (-1.5, -3.5) {GPU 0};
+\node[gpu] (ag1a) at (0, -3.5) {GPU 1};
+\node[gpu] (ag2a) at (1.5, -3.5) {GPU 2};
+\foreach \x in {-1.5, 0, 1.5} {
+    \node[data=defblue] at (\x-0.3, -4.0) {$a_0$};
+    \node[data=thmgreen] at (\x, -4.0) {$a_1$};
+    \node[data=exorange] at (\x+0.3, -4.0) {$a_2$};
+}
+\draw[arrow] (0, -2.8) -- (0, -3.2);
+
+% ── Reduce-Scatter ──
+\node[opname] at (5.5, -1.0) {Reduce-Scatter};
+\node[gpu] (rs0) at (4, -2.0) {GPU 0};
+\node[gpu] (rs1) at (5.5, -2.0) {GPU 1};
+\node[gpu] (rs2) at (7, -2.0) {GPU 2};
+\foreach \x/\c in {4/defblue, 5.5/thmgreen, 7/exorange} {
+    \node[data=\c] at (\x, -2.5) {$g_i$};
+}
+% After
+\node[gpu] (rs0a) at (4, -3.5) {GPU 0};
+\node[gpu] (rs1a) at (5.5, -3.5) {GPU 1};
+\node[gpu] (rs2a) at (7, -3.5) {GPU 2};
+\node[data=defblue] at (4, -4.0) {$\Sigma g_0$};
+\node[data=thmgreen] at (5.5, -4.0) {$\Sigma g_1$};
+\node[data=exorange] at (7, -4.0) {$\Sigma g_2$};
+\draw[arrow] (5.5, -2.8) -- (5.5, -3.2);
+
+% Labels
+\node[font=\tiny\itshape, color=textmuted] at (-5.5, 1.7) {$\downarrow$};
+\node[font=\tiny\itshape, color=textmuted] at (0, 1.7) {$\downarrow$};
+\node[font=\tiny\itshape, color=textmuted] at (5.5, 1.7) {$\downarrow$};
+
+\end{tikzpicture}
+\caption{六种核心集合通信操作示意图。上方三列为 Broadcast、Scatter、Gather（一对多/多对一）；下方三列为 All-Reduce、All-Gather、Reduce-Scatter（多对多）。}
+\label{fig:ch12:collectives}
+\end{figure}
+
+下面逐一用数学符号精确描述这些操作。
+
+\textbf{All-Gather}：假设矩阵 $\mathbf{A}$ 按行分片到 $M$ 个设备上，每个设备持有 $\mathbf{A}[I, J_Y]$（即列维度 $J$ 沿 mesh 轴 $Y$ 分片）。All-Gather 操作移除该分片：
+\[
+\operatorname{AllGather}_Y : \mathbf{A}[I, J_Y] \to \mathbf{A}[I, J]
+\]
+
+\textbf{Reduce-Scatter}：每个设备持有未规约的完整数据，操作执行规约并添加分片：
+\[
+\operatorname{ReduceScatter}_{Y,J} : \mathbf{A}[I, J]\{U_Y\} \to \mathbf{A}[I, J_Y]
+\]
+其中 $\{U_Y\}$ 表示数据沿 mesh 轴 $Y$ 尚未规约。
+
+\textbf{All-Reduce}：每个设备持有未规约数据，操作执行规约且每个设备保留完整结果：
+\[
+\operatorname{AllReduce}_Y : \mathbf{A}[I, J]\{U_Y\} \to \mathbf{A}[I, J]
+\]
+
+\begin{keypoint}
+All-Reduce = Reduce-Scatter + All-Gather。这一分解是理解 ZeRO 和张量并行通信代价的关键。
+\end{keypoint}
+
+\begin{remark}
+对于 Ring 拓扑下的 All-Gather、Reduce-Scatter 和 All-Reduce，\textbf{总通信量}约为 $2(M-1)/M \cdot N$，在 $M$ 较大时趋近于 $2N$，与设备数量无关。但通信\textbf{延迟}仍为 $O(M)$（需 $M-1$ 步），因此在数据量小、延迟主导的场景下，设备数仍然影响通信时间。
+\end{remark}
+
+\subsection{前向/反向传播中的对偶关系}
+
+集合通信操作在前向传播和反向传播之间存在优美的\textbf{对偶关系}：
+
+\begin{itemize}
+    \item \textbf{前向 All-Gather $\leftrightarrow$ 反向 Reduce-Scatter}：All-Gather 在前向传播中将相同数据广播到每个设备参与不同的下游计算。在反向传播中，上游梯度需要在分叉点求和（如果 $x = a + b$，则 $\partial f / \partial x$ 需要将所有分支的梯度相加），这正好是 Reduce-Scatter 操作——``前向扇出 $\to$ 反向求和''。
+    \item \textbf{前向 Reduce-Scatter $\leftrightarrow$ 反向 All-Gather}：Reduce-Scatter 在前向传播中将多个输入求和为一个数据块。在反向传播中，求和节点将上游梯度复制到每个加数——``前向求和 $\to$ 反向扇出''。
+\end{itemize}
+
+\begin{theorem}{All-Reduce 的反向传播 / Backward of All-Reduce}{ch12:thm:allreduce-backward}
+All-Reduce 的反向传播仍然是一个 All-Reduce。这是因为 All-Reduce = Reduce-Scatter + All-Gather，其反向为 All-Gather + Reduce-Scatter = All-Reduce。
+\end{theorem}
+
+
+% ============================================================
+\subsection{Ring All-Reduce}
+\label{sec:ch12-ring}
+% ============================================================
+
+\vocabterm{Ring All-Reduce}{环形全规约}是 All-Reduce 最常用的实现方式，它将操作分解为两个阶段：先执行 Reduce-Scatter，再执行 All-Gather。每个进程只与两个邻居通信，形成一个环形拓扑。
+
+% ── TikZ 图 2：Ring All-Reduce ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    gpu/.style={circle, draw=defblue, fill=defblue!12, minimum size=1.4cm, font=\small\bfseries, text=textmain},
+    phase/.style={font=\normalsize\bfseries, color=redprimary},
+    arrow/.style={-Stealth, very thick, draw=#1!70},
+    arrow/.default=defblue,
+    datalabel/.style={font=\tiny, color=textmuted, align=center}
+]
+
+% ── Phase 1: Reduce-Scatter ──
+\node[phase] at (-4.5, 3.5) {Phase 1: Reduce-Scatter};
+\node[datalabel] at (-4.5, 2.8) {\text{执行算术运算，无冗余复制}};
+
+\node[gpu] (p1g0) at (-6.3, 1.2) {GPU 0};
+\node[gpu] (p1g1) at (-2.7, 1.2) {GPU 1};
+\node[gpu] (p1g2) at (-2.7, -1.2) {GPU 2};
+\node[gpu] (p1g3) at (-6.3, -1.2) {GPU 3};
+
+\draw[arrow=thmgreen] (p1g0) -- (p1g1) node[midway, above, font=\scriptsize, color=thmgreen] {$s_0$};
+\draw[arrow=exorange] (p1g1) -- (p1g2) node[midway, right, font=\scriptsize, color=exorange] {$s_1$};
+\draw[arrow=vocabpurple] (p1g2) -- (p1g3) node[midway, below, font=\scriptsize, color=vocabpurple] {$s_2$};
+\draw[arrow=redprimary] (p1g3) -- (p1g0) node[midway, left, font=\scriptsize, color=redprimary] {$s_3$};
+
+% Result annotation
+\node[datalabel] at (-4.5, -2.3) {\text{每个 GPU 获得一个已规约的子集}};
+
+% ── Phase 2: All-Gather ──
+\node[phase] at (4.5, 3.5) {Phase 2: All-Gather};
+\node[datalabel] at (4.5, 2.8) {\text{复制数据，无算术运算}};
+
+\node[gpu] (p2g0) at (2.7, 1.2) {GPU 0};
+\node[gpu] (p2g1) at (6.3, 1.2) {GPU 1};
+\node[gpu] (p2g2) at (6.3, -1.2) {GPU 2};
+\node[gpu] (p2g3) at (2.7, -1.2) {GPU 3};
+
+\draw[arrow=thmgreen] (p2g0) -- (p2g1) node[midway, above, font=\scriptsize, color=thmgreen] {$\Sigma s_0$};
+\draw[arrow=exorange] (p2g1) -- (p2g2) node[midway, right, font=\scriptsize, color=exorange] {$\Sigma s_1$};
+\draw[arrow=vocabpurple] (p2g2) -- (p2g3) node[midway, below, font=\scriptsize, color=vocabpurple] {$\Sigma s_2$};
+\draw[arrow=redprimary] (p2g3) -- (p2g0) node[midway, left, font=\scriptsize, color=redprimary] {$\Sigma s_3$};
+
+\node[datalabel] at (4.5, -2.3) {\text{每个 GPU 获得完整的已规约结果}};
+
+% Connecting arrow
+\draw[-Stealth, ultra thick, draw=redprimary!50, dashed] (-1.2, 0) -- (1.2, 0) node[midway, above, font=\scriptsize\bfseries, color=redprimary] {\text{然后}};
+
+\end{tikzpicture}
+\caption{Ring All-Reduce 的两个阶段。Phase 1（Reduce-Scatter）：数据在环中传递并累加，每个 GPU 获得一部分已规约的结果。Phase 2（All-Gather）：已规约的数据块在环中传递，每个 GPU 收集完整结果。}
+\label{fig:ch12:ring-allreduce}
+\end{figure}
+
+\textbf{算法流程}：
+\begin{enumerate}
+    \item 初始时，每个 GPU 持有未规约的完整数据。
+    \item \textbf{Reduce-Scatter 阶段}（$M-1$ 步）：每一步中，每个 GPU 将自己的一个数据块发送给环中的下一个邻居，同时接收上一个邻居发来的数据块，并将其与本地对应位置的数据进行规约（如求和）。$M-1$ 步后，每个 GPU 持有 $1/M$ 的已规约结果。
+    \item \textbf{All-Gather 阶段}（$M-1$ 步）：每一步中，每个 GPU 将已规约的数据块转发给下一个邻居，同时接收并存储上一个邻居转发的已规约数据块。$M-1$ 步后，每个 GPU 拥有完整的已规约结果。
+\end{enumerate}
+
+\begin{remark}
+Ring All-Reduce 中每个 GPU 在两个阶段各发送 $(M-1)/M$ 倍的数据量。总通信量为 $2 \cdot \frac{M-1}{M} \cdot N$，其中 $N$ 是数据总大小。当 $M$ 很大时，这趋近于 $2N$——\textbf{与 GPU 数量无关}。
+\end{remark}
+
+
+\subsection{分片记号 / Partitioning Notation}
+\label{sec:ch12-notation}
+
+为了精确描述张量在设备间的分布方式，我们引入\textbf{分片记号}。假设设备网格（device mesh）有轴 $(X, Y)$，矩阵 $\mathbf{A}$ 有轴 $(I, J)$：
+
+\begin{itemize}
+    \item $I_X$：将 $\mathbf{A}$ 的行沿 mesh 轴 $X$（沿每行设备）切分
+    \item $I_Y$：将 $\mathbf{A}$ 的行沿 mesh 轴 $Y$（沿每列设备）切分
+    \item $J_X$：将 $\mathbf{A}$ 的列沿 mesh 轴 $X$ 切分
+    \item $J_Y$：将 $\mathbf{A}$ 的列沿 mesh 轴 $Y$ 切分
+    \item $I_{XY}$：将 $\mathbf{A}$ 的行沿展平的 $XY$ mesh 切分（即所有设备）
+    \item $I$（无下标）：不对 $\mathbf{A}$ 的行进行切分
+    \item 如果某个 mesh 维度未出现在记号中，表示数据沿该维度被\textbf{复制}
+\end{itemize}
+
+% ── TikZ 图：分片记号可视化 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    cell/.style={rectangle, minimum width=1cm, minimum height=0.6cm, draw=borderwarm, font=\tiny},
+    mlabel/.style={font=\scriptsize\bfseries, color=#1},
+    mlabel/.default=defblue,
+    bracket/.style={decorate, decoration={brace, amplitude=4pt}, thick, draw=#1},
+    bracket/.default=defblue
+]
+
+% ── A[I_X, J]: rows split along X ──
+\node[mlabel=redprimary] at (0, 2.0) {$\mathbf{A}[I_X, J]$};
+% Device mesh: 2x2
+\matrix[matrix of nodes, nodes={cell}, column sep=-\pgflinewidth, row sep=-\pgflinewidth] (m1) at (0, 0.5) {
+    |[fill=defblue!20]| $a_{00}$ & |[fill=defblue!20]| $a_{01}$ & |[fill=defblue!20]| $a_{02}$ & |[fill=defblue!20]| $a_{03}$ \\
+    |[fill=defblue!20]| $a_{10}$ & |[fill=defblue!20]| $a_{11}$ & |[fill=defblue!20]| $a_{12}$ & |[fill=defblue!20]| $a_{13}$ \\
+    |[fill=thmgreen!20]| $a_{20}$ & |[fill=thmgreen!20]| $a_{21}$ & |[fill=thmgreen!20]| $a_{22}$ & |[fill=thmgreen!20]| $a_{23}$ \\
+    |[fill=thmgreen!20]| $a_{30}$ & |[fill=thmgreen!20]| $a_{31}$ & |[fill=thmgreen!20]| $a_{32}$ & |[fill=thmgreen!20]| $a_{33}$ \\
+};
+\draw[bracket=defblue] (m1-1-4.north east) ++(0.15,0) -- ++(0, -0.6*2) node[midway, right=4pt, font=\tiny, color=defblue] {$X{=}0$};
+\draw[bracket=thmgreen] (m1-3-4.north east) ++(0.15,0) -- ++(0, -0.6*2) node[midway, right=4pt, font=\tiny, color=thmgreen] {$X{=}1$};
+\node[font=\tiny\itshape, color=textmuted] at (0, -1.0) {\text{行按 $X$ 切分，列不切分}};
+
+% ── A[I, J_Y]: cols split along Y ──
+\node[mlabel=redprimary] at (5.5, 2.0) {$\mathbf{A}[I, J_Y]$};
+\matrix[matrix of nodes, nodes={cell}, column sep=-\pgflinewidth, row sep=-\pgflinewidth] (m2) at (5.5, 0.5) {
+    |[fill=exorange!20]| $a_{00}$ & |[fill=exorange!20]| $a_{01}$ & |[fill=vocabpurple!20]| $a_{02}$ & |[fill=vocabpurple!20]| $a_{03}$ \\
+    |[fill=exorange!20]| $a_{10}$ & |[fill=exorange!20]| $a_{11}$ & |[fill=vocabpurple!20]| $a_{12}$ & |[fill=vocabpurple!20]| $a_{13}$ \\
+    |[fill=exorange!20]| $a_{20}$ & |[fill=exorange!20]| $a_{21}$ & |[fill=vocabpurple!20]| $a_{22}$ & |[fill=vocabpurple!20]| $a_{23}$ \\
+    |[fill=exorange!20]| $a_{30}$ & |[fill=exorange!20]| $a_{31}$ & |[fill=vocabpurple!20]| $a_{32}$ & |[fill=vocabpurple!20]| $a_{33}$ \\
+};
+\draw[bracket=exorange, decoration={brace, amplitude=4pt, mirror}] (m2-4-1.south west) ++(0,-0.15) -- ++(1cm*2, 0) node[midway, below=4pt, font=\tiny, color=exorange] {$Y{=}0$};
+\draw[bracket=vocabpurple, decoration={brace, amplitude=4pt, mirror}] (m2-4-3.south west) ++(0,-0.15) -- ++(1cm*2, 0) node[midway, below=4pt, font=\tiny, color=vocabpurple] {$Y{=}1$};
+\node[font=\tiny\itshape, color=textmuted] at (5.5, -1.0) {\text{列按 $Y$ 切分，行不切分}};
+
+% ── A[I_X, J_Y]: both split ──
+\node[mlabel=redprimary] at (11, 2.0) {$\mathbf{A}[I_X, J_Y]$};
+\matrix[matrix of nodes, nodes={cell}, column sep=-\pgflinewidth, row sep=-\pgflinewidth] (m3) at (11, 0.5) {
+    |[fill=defblue!20]| $a_{00}$ & |[fill=defblue!20]| $a_{01}$ & |[fill=exorange!20]| $a_{02}$ & |[fill=exorange!20]| $a_{03}$ \\
+    |[fill=defblue!20]| $a_{10}$ & |[fill=defblue!20]| $a_{11}$ & |[fill=exorange!20]| $a_{12}$ & |[fill=exorange!20]| $a_{13}$ \\
+    |[fill=thmgreen!20]| $a_{20}$ & |[fill=thmgreen!20]| $a_{21}$ & |[fill=vocabpurple!20]| $a_{22}$ & |[fill=vocabpurple!20]| $a_{23}$ \\
+    |[fill=thmgreen!20]| $a_{30}$ & |[fill=thmgreen!20]| $a_{31}$ & |[fill=vocabpurple!20]| $a_{32}$ & |[fill=vocabpurple!20]| $a_{33}$ \\
+};
+\node[font=\tiny, color=defblue] at (10.0, 1.5) {$(0,0)$};
+\node[font=\tiny, color=exorange] at (12.0, 1.5) {$(0,1)$};
+\node[font=\tiny, color=thmgreen] at (10.0, -0.2) {$(1,0)$};
+\node[font=\tiny, color=vocabpurple] at (12.0, -0.2) {$(1,1)$};
+\node[font=\tiny\itshape, color=textmuted] at (11, -1.0) {\text{行按 $X$、列按 $Y$ 切分}};
+
+\end{tikzpicture}
+\caption{分片记号可视化（$4 \times 4$ 矩阵在 $2 \times 2$ 设备网格上的三种分片方式）。颜色表示不同设备持有的数据。}
+\label{fig:ch12:partitioning}
+\end{figure}
+
+\begin{example}{分片记号的含义}{ch12:ex:notation}
+考虑一个 $2 \times 2$ 的设备网格（$X$ 轴 2 个设备，$Y$ 轴 2 个设备）和矩阵 $\mathbf{A} \in \R^{m \times n}$：
+\begin{itemize}
+    \item $\mathbf{A}[I_X, J]$：行按 $X$ 轴切分，列不切分。每行设备持有 $m/2$ 行、完整 $n$ 列。
+    \item $\mathbf{A}[I, J_Y]$：行不切分，列按 $Y$ 轴切分。每列设备持有完整 $m$ 行、$n/2$ 列。$Y$ 轴不出现说明每列内的设备持有相同数据。
+    \item $\mathbf{A}[I_X, J_Y]$：行按 $X$ 切分，列按 $Y$ 切分。每个设备持有 $m/2 \times n/2$ 的子矩阵。
+\end{itemize}
+\end{example}
+
+
+\subsection{分片矩阵乘法 / Sharded Matrix Multiplication}
+\label{sec:ch12-sharded-matmul}
+
+矩阵乘法的一个关键性质是：\textbf{当矩阵以分块形式表示时，乘积可以用分块矩阵乘法计算}。这意味着我们可以将大矩阵乘法分配到多个设备上。根据收缩维度（contracting dimension）的分片情况，分为以下四种情况：
+
+\textbf{Case 1：两个矩阵的收缩维度都没有被分片}。
+\[
+\mathbf{A}[I_X, J] \cdot \mathbf{B}[J, K_Y] \to \mathbf{C}[I_X, K_Y]
+\]
+\textbf{不需要任何通信}——每个设备直接执行本地分块矩阵乘法，输出自然地以所需方式分片。
+
+\textbf{Case 2：$\mathbf{A}$ 或 $\mathbf{B}$ 的收缩维度被分片}。
+\[
+\mathbf{A}[I, J_X] \cdot \mathbf{B}[J, K] \to \mathbf{C}[I, K]
+\]
+需要先 All-Gather $\mathbf{A}$ 的分片，使每个设备获得完整副本：
+\[
+\operatorname{AllGather}_X : \mathbf{A}[I, J_X] \to \mathbf{A}[I, J]
+\]
+然后执行本地矩阵乘法。
+
+\textbf{Case 3：两个矩阵的收缩维度都沿相同轴分片}。
+\[
+\mathbf{A}[I, J_X] \cdot \mathbf{B}[J_X, K] \to \mathbf{C}[I, K]
+\]
+每个设备可以计算本地矩阵乘法，但结果只是部分和（partial sum）。用 $\mathbf{C}[I,K]\{U_X\}$ 表示沿 $X$ 轴未规约。需要 All-Reduce：
+\[
+\operatorname{AllReduce}_X : \mathbf{C}[I, K]\{U_X\} \to \mathbf{C}[I, K]
+\]
+
+\textbf{Case 4：两个矩阵的非收缩维度沿相同轴分片}。此情况需要重分片（resharding）其中一个矩阵以消除冲突。
+
+\begin{warningbox}[选择分片方案]
+并行矩阵乘法的通信代价完全取决于分片方案的选择。Case 1（零通信）是最理想的情况。张量并行的核心思想就是精心选择权重矩阵的分片方式，使得通信量最小化。
+\end{warningbox}
+
+% ── TikZ 图：分片矩阵乘法 4 Cases ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    mat/.style={rectangle, minimum width=1.4cm, minimum height=1.0cm, draw=#1, thick, font=\scriptsize\bfseries, align=center, rounded corners=2pt},
+    mat/.default=defblue,
+    comm/.style={rectangle, rounded corners=3pt, draw=redprimary, fill=bgaccent, font=\tiny\bfseries, text=redprimary, inner sep=3pt},
+    nocomm/.style={rectangle, rounded corners=3pt, draw=thmgreen, fill=lightgreen, font=\tiny\bfseries, text=thmgreen, inner sep=3pt},
+    caselbl/.style={font=\scriptsize\bfseries, color=textmain},
+    times/.style={font=\scriptsize, color=textmuted},
+]
+
+% Case 1
+\node[caselbl] at (0, 0.9) {Case 1};
+\node[mat=defblue, fill=lightblue] (a1) at (-0.8, 0) {$A[I_X,J]$};
+\node[times] at (0, 0) {$\times$};
+\node[mat=thmgreen, fill=lightgreen] (b1) at (0.8, 0) {$B[J,K_Y]$};
+\node[nocomm] at (0, -0.8) {零通信};
+
+% Case 2
+\node[caselbl] at (3.8, 0.9) {Case 2};
+\node[mat=defblue, fill=lightblue] (a2) at (3.0, 0) {$A[I,J_X]$};
+\node[times] at (3.8, 0) {$\times$};
+\node[mat=thmgreen, fill=lightgreen] (b2) at (4.6, 0) {$B[J,K]$};
+\node[comm] at (3.8, -0.8) {All-Gather};
+
+% Case 3
+\node[caselbl] at (7.6, 0.9) {Case 3};
+\node[mat=defblue, fill=lightblue] (a3) at (6.8, 0) {$A[I,J_X]$};
+\node[times] at (7.6, 0) {$\times$};
+\node[mat=thmgreen, fill=lightgreen] (b3) at (8.4, 0) {$B[J_X,K]$};
+\node[comm] at (7.6, -0.8) {All-Reduce};
+
+% Case 4
+\node[caselbl] at (11.4, 0.9) {Case 4};
+\node[mat=defblue, fill=lightblue] (a4) at (10.6, 0) {$A[I_X,J]$};
+\node[times] at (11.4, 0) {$\times$};
+\node[mat=thmgreen, fill=lightgreen] (b4) at (12.2, 0) {$B[J,K_X]$};
+\node[comm] at (11.4, -0.8) {Reshard};
+
+% Subscript annotations
+\node[font=\tiny, color=textmuted, align=center] at (0, -1.4) {收缩维度\\未分片};
+\node[font=\tiny, color=textmuted, align=center] at (3.8, -1.4) {一侧收缩\\维度分片};
+\node[font=\tiny, color=textmuted, align=center] at (7.6, -1.4) {两侧收缩\\维度同轴分片};
+\node[font=\tiny, color=textmuted, align=center] at (11.4, -1.4) {非收缩维度\\同轴冲突};
+
+\end{tikzpicture}
+\caption{分片矩阵乘法的四种情况及所需通信操作。下标 $X$ 表示沿设备网格的 $X$ 轴分片。Case 1 无需通信，是张量并行设计的理想目标。}
+\label{fig:ch12:sharded-matmul-cases}
+\end{figure}
+
+
+% ============================================================
+\section{Data Parallelism / \cn{数据并行}}
+\label{sec:ch12-data-parallel}
+% ============================================================
+
+\vocabterm{Data parallelism}{数据并行}是最基础也最常用的并行策略。它将一个大 batch 的数据拆分成多个 micro-batch，分配到不同设备上并行计算，然后同步梯度。
+
+\subsection{Naive Data Parallelism (DDP)}
+
+\begin{definition}{Distributed Data Parallel / 分布式数据并行}{ch12:def:ddp}
+\vocabterm{DDP}{分布式数据并行}将 $B$ 个样本的 batch 拆分到 $M$ 个设备上，每个设备处理 $B/M$ 个样本的 micro-batch。所有设备持有\textbf{完整模型参数副本}。训练步骤如下：
+\begin{enumerate}
+    \item 每个 GPU 在本地 micro-batch 上执行前向传播
+    \item 每个 GPU 计算所有参数的梯度
+    \item \textbf{All-Reduce} 梯度，使每个 GPU 获得平均梯度 $\bar{g}$
+    \item 每个 GPU 独立执行相同的参数更新
+\end{enumerate}
+\end{definition}
+
+% ── TikZ 图 3：数据并行架构 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    device/.style={rectangle, rounded corners=4pt, draw=defblue, fill=defblue!8, minimum width=3cm, minimum height=4.5cm, font=\small},
+    comp/.style={rectangle, rounded corners=3pt, draw=#1, fill=#1!15, minimum width=2.4cm, minimum height=0.6cm, font=\scriptsize, text=textmain, align=center},
+    comp/.default=defblue,
+    batchbox/.style={rectangle, rounded corners=3pt, draw=exorange, fill=exorange!15, minimum width=2.4cm, minimum height=0.5cm, font=\scriptsize, text=textmain, align=center},
+    arrow/.style={-Stealth, thick, draw=textmuted!60},
+    commarrow/.style={-Stealth, very thick, draw=redprimary}
+]
+
+% GPU 0
+\node[device] (dev0) at (0, 0) {};
+\node[font=\small\bfseries, color=defblue] at (0, 2.6) {GPU 0};
+\node[batchbox] (b0) at (0, 1.7) {Micro-batch 0};
+\node[comp] (fwd0) at (0, 0.8) {Forward};
+\node[comp=thmgreen] (bwd0) at (0, -0.1) {Backward};
+\node[comp=exorange] (grad0) at (0, -1.0) {$\nabla_0$};
+\node[comp=redprimary] (upd0) at (0, -1.9) {Update};
+
+% GPU 1
+\node[device] (dev1) at (4.5, 0) {};
+\node[font=\small\bfseries, color=defblue] at (4.5, 2.6) {GPU 1};
+\node[batchbox] (b1) at (4.5, 1.7) {Micro-batch 1};
+\node[comp] (fwd1) at (4.5, 0.8) {Forward};
+\node[comp=thmgreen] (bwd1) at (4.5, -0.1) {Backward};
+\node[comp=exorange] (grad1) at (4.5, -1.0) {$\nabla_1$};
+\node[comp=redprimary] (upd1) at (4.5, -1.9) {Update};
+
+% GPU 2
+\node[device] (dev2) at (9, 0) {};
+\node[font=\small\bfseries, color=defblue] at (9, 2.6) {GPU 2};
+\node[batchbox] (b2) at (9, 1.7) {Micro-batch 2};
+\node[comp] (fwd2) at (9, 0.8) {Forward};
+\node[comp=thmgreen] (bwd2) at (9, -0.1) {Backward};
+\node[comp=exorange] (grad2) at (9, -1.0) {$\nabla_2$};
+\node[comp=redprimary] (upd2) at (9, -1.9) {Update};
+
+% All-Reduce arrows
+\draw[commarrow, <->] (grad0.east) -- (grad1.west) node[midway, above, font=\scriptsize\bfseries, color=redprimary] {All-Reduce};
+\draw[commarrow, <->] (grad1.east) -- (grad2.west) node[midway, above, font=\scriptsize\bfseries, color=redprimary] {All-Reduce};
+
+% Internal arrows
+\foreach \i in {0, 1, 2} {
+    \pgfmathsetmacro{\x}{4.5*\i}
+    \draw[arrow] (0+\x, 1.4) -- (0+\x, 1.1);
+    \draw[arrow] (0+\x, 0.5) -- (0+\x, 0.2);
+    \draw[arrow] (0+\x, -0.4) -- (0+\x, -0.7);
+    \draw[arrow] (0+\x, -1.3) -- (0+\x, -1.6);
+}
+
+\end{tikzpicture}
+\caption{DDP 数据并行架构。每个 GPU 持有完整模型副本，处理不同的 micro-batch。梯度通过 All-Reduce 同步后，每个 GPU 独立执行相同的参数更新。}
+\label{fig:ch12:ddp}
+\end{figure}
+
+\begin{keypoint}
+DDP 的通信只发生在反向传播阶段（梯度同步）。当模型能放进单个设备时，DDP 是首选方案——它的实现简单，通信开销可控，且可以通过\textbf{梯度计算与通信重叠}（overlap）来隐藏通信延迟。
+\end{keypoint}
+
+\textbf{DDP 的局限性}：
+\begin{itemize}
+    \item 需要 $M < B$（设备数不超过 batch size），否则每个 micro-batch 太小。我们并不希望 $B$ 超过\textbf{临界批量大小}（critical batch size），否则训练效率会下降。
+    \item 每个设备必须能放下完整模型。对于 70B+ 参数的模型（即使使用混合精度，参数本身也需要 $\sim$140\,GB），这是不可能的。
+    \item 即使 ZeRO Stage 3 可以减少参数内存，\textbf{激活值的内存仍然不会被减少}。
+\end{itemize}
+
+
+% ============================================================
+\subsection{ZeRO: Zero Redundancy Optimizer}
+\label{sec:ch12-zero}
+% ============================================================
+
+\vocabterm{ZeRO}{零冗余优化器}（Zero Redundancy Optimizer）是 DeepSpeed 提出的一系列优化，通过在设备间\textbf{分片}（shard）不同的训练状态来减少内存冗余。ZeRO 分为三个阶段，每个阶段渐进地减少更多的内存冗余。
+
+\subsubsection{ZeRO Stage 1：分片优化器状态}
+
+每个设备只持有 $1/M$ 的优化器状态（如 Adam 的 $m$ 和 $v$ 向量），并且只更新其对应的参数子集。
+
+\begin{enumerate}
+    \item 每个 GPU 在本地 micro-batch 上执行前向传播
+    \item 每个 GPU 计算所有参数的梯度
+    \item \textbf{Reduce-Scatter} 梯度：每个 GPU 获得其参数子集的已规约梯度
+    \item 每个 GPU 使用本地优化器状态更新其参数子集
+    \item \textbf{All-Gather} 更新后的参数，使每个 GPU 获得完整参数
+\end{enumerate}
+
+\begin{remark}
+DDP 使用一次 All-Reduce，ZeRO Stage 1 使用 Reduce-Scatter + All-Gather。由于 All-Reduce $=$ Reduce-Scatter $+$ All-Gather，两者的\textbf{通信量完全相同}！ZeRO Stage 1 是``免费的内存优化''。
+\end{remark}
+
+\subsubsection{ZeRO Stage 2：分片优化器状态 + 梯度}
+
+在 Stage 1 的基础上，进一步分片梯度——每个设备只保留 $1/M$ 的梯度。
+
+\begin{enumerate}
+    \item 每个 GPU 在本地 micro-batch 上执行前向传播
+    \item 在反向传播过程中，每层的梯度\textbf{立即进行 Reduce-Scatter}。每个 GPU 只保留属于自己的梯度子集，其余立即释放。
+    \item 每个 GPU 使用本地优化器状态更新其参数子集
+    \item \textbf{All-Gather} 更新后的参数
+\end{enumerate}
+
+\subsubsection{ZeRO Stage 3：分片全部训练状态 (FSDP)}
+
+ZeRO Stage 3 进一步分片\textbf{参数本身}——每个设备只持有 $1/M$ 的模型参数。这就是 PyTorch 中的\vocabterm{FSDP}{完全分片数据并行}（Fully Sharded Data Parallel）。
+
+\begin{itemize}
+    \item 在前向传播中，每一层计算前通过 \textbf{All-Gather} 临时收集该层的完整参数，计算完成后立即丢弃
+    \item 在反向传播中，同样先 All-Gather 参数用于梯度计算，然后 \textbf{Reduce-Scatter} 梯度
+    \item 可以训练\textbf{单个 GPU 放不下的模型}
+\end{itemize}
+
+\begin{keypoint}
+ZeRO Stage 1、2、3 的\textbf{通信量相同}（都等价于一次 All-Reduce 的代价）。它们的区别仅在于内存的节省程度。但 FSDP 虽然分片了参数，每个 rank 仍然计算\textbf{完整的前向传播}——它通过 All-Gather 临时恢复参数来实现这一点。
+\end{keypoint}
+
+% ── TikZ 图 4：ZeRO 三阶段对比 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    stage/.style={rectangle, rounded corners=5pt, draw=defblue, fill=bgcard, minimum width=3.5cm, minimum height=5.5cm},
+    mem/.style={rectangle, rounded corners=2pt, minimum width=2.8cm, minimum height=0.7cm, font=\scriptsize, text=white, align=center},
+    full/.style={mem, fill=#1},
+    shard/.style={mem, fill=#1!40, draw=#1, dashed},
+    stitle/.style={font=\small\bfseries, color=redprimary},
+    mlabel/.style={font=\tiny, color=textmuted, align=center}
+]
+
+% Stage 0: DDP baseline
+\node[stage] (s0) at (0, 0) {};
+\node[stitle] at (0, 3.2) {DDP (Baseline)};
+\node[full=defblue] (s0p) at (0, 1.8) {\text{Parameters}};
+\node[full=thmgreen] (s0g) at (0, 0.8) {\text{Gradients}};
+\node[full=exorange] (s0o) at (0, -0.5) {\text{Optimizer ($m$)}};
+\node[full=redprimary] (s0v) at (0, -1.5) {\text{Optimizer ($v$)}};
+\node[mlabel] at (0, -2.5) {\text{每 GPU 内存:} $16\Phi$};
+
+% Stage 1
+\node[stage] (s1) at (4.5, 0) {};
+\node[stitle] at (4.5, 3.2) {ZeRO Stage 1};
+\node[full=defblue] (s1p) at (4.5, 1.8) {\text{Parameters}};
+\node[full=thmgreen] (s1g) at (4.5, 0.8) {\text{Gradients}};
+\node[shard=exorange] (s1o) at (4.5, -0.5) {\text{Opt.\ $m$ (1/M)}};
+\node[shard=redprimary] (s1v) at (4.5, -1.5) {\text{Opt.\ $v$ (1/M)}};
+\node[mlabel] at (4.5, -2.5) {\text{每 GPU 内存:} $4\Phi + 12\Phi/M$};
+
+% Stage 2
+\node[stage] (s2) at (9, 0) {};
+\node[stitle] at (9, 3.2) {ZeRO Stage 2};
+\node[full=defblue] (s2p) at (9, 1.8) {\text{Parameters}};
+\node[shard=thmgreen] (s2g) at (9, 0.8) {\text{Grad.\ (1/M)}};
+\node[shard=exorange] (s2o) at (9, -0.5) {\text{Opt.\ $m$ (1/M)}};
+\node[shard=redprimary] (s2v) at (9, -1.5) {\text{Opt.\ $v$ (1/M)}};
+\node[mlabel] at (9, -2.5) {\text{每 GPU 内存:} $2\Phi + 14\Phi/M$};
+
+% Stage 3 / FSDP
+\node[stage] (s3) at (13.5, 0) {};
+\node[stitle] at (13.5, 3.2) {ZeRO Stage 3};
+\node[font=\scriptsize\bfseries, color=vocabpurple] at (13.5, 2.7) {(FSDP)};
+\node[shard=defblue] (s3p) at (13.5, 1.8) {\text{Params (1/M)}};
+\node[shard=thmgreen] (s3g) at (13.5, 0.8) {\text{Grad.\ (1/M)}};
+\node[shard=exorange] (s3o) at (13.5, -0.5) {\text{Opt.\ $m$ (1/M)}};
+\node[shard=redprimary] (s3v) at (13.5, -1.5) {\text{Opt.\ $v$ (1/M)}};
+\node[mlabel] at (13.5, -2.5) {\text{每 GPU 内存:} $16\Phi/M$};
+
+% Legend
+\node[full=defblue, minimum width=1.2cm, minimum height=0.35cm] at (3, -3.8) {};
+\node[font=\tiny, right] at (3.7, -3.8) {\text{完整副本}};
+\node[shard=defblue, minimum width=1.2cm, minimum height=0.35cm] at (7, -3.8) {};
+\node[font=\tiny, right] at (7.7, -3.8) {\text{分片 (1/M)}};
+
+% Arrows indicating progression
+\draw[-Stealth, thick, draw=redprimary!50] (2, 0) -- (2.8, 0);
+\draw[-Stealth, thick, draw=redprimary!50] (6.5, 0) -- (7.3, 0);
+\draw[-Stealth, thick, draw=redprimary!50] (11, 0) -- (11.8, 0);
+
+\end{tikzpicture}
+\caption{ZeRO 三个阶段的内存对比。$\Phi$ 为模型参数量。DDP 中每个 GPU 存储 $16\Phi$ 字节（fp16 参数 $2\Phi$ + fp16 梯度 $2\Phi$ + fp32 主参数 $4\Phi$ + Adam $m$ 向量 $4\Phi$ + Adam $v$ 向量 $4\Phi$）。ZeRO 渐进地将更多训练状态分片到 $M$ 个设备上。虚线框表示只存 $1/M$。}
+\label{fig:ch12:zero-stages}
+\end{figure}
+
+\begin{example}{ZeRO 内存节省计算}{ch12:ex:zero-mem}
+假设一个 7B 参数模型使用 Adam 优化器、混合精度训练，$M = 8$ 个 GPU：
+\begin{itemize}
+    \item \textbf{DDP}：每 GPU 需 $16 \times 7 = 112$\,GB（单张 80\,GB GPU 放不下）
+    \item \textbf{ZeRO Stage 1}：每 GPU 需 $4 \times 7 + 12 \times 7 / 8 = 28 + 10.5 = 38.5$\,GB
+    \item \textbf{ZeRO Stage 2}：每 GPU 需 $2 \times 7 + 14 \times 7 / 8 = 14 + 12.25 = 26.25$\,GB
+    \item \textbf{ZeRO Stage 3}：每 GPU 需 $16 \times 7 / 8 = 14$\,GB
+\end{itemize}
+以上只是\textbf{参数和优化器状态}的内存，还需额外的激活值内存。Stage 3 使得 7B 模型轻松放入 8$\times$A100 (80\,GB) 集群。
+\end{example}
+
+
+% ============================================================
+\section{Pipeline Parallelism / \cn{流水线并行}}
+\label{sec:ch12-pipeline}
+% ============================================================
+
+当模型太大无法放入单个设备时（即使使用 ZeRO），或者当数据并行的扩展遇到临界批量大小限制时，我们需要\vocabterm{model parallelism}{模型并行}——将模型本身拆分到多个设备上。
+
+\vocabterm{Pipeline parallelism}{流水线并行}是一种按\textbf{层}拆分模型的方式：将模型的连续层组分配到不同的设备上，数据像流水线一样依次流过各个阶段。
+
+\begin{definition}{Pipeline Parallelism / 流水线并行}{ch12:def:pipeline}
+在流水线并行中，模型的 $L$ 层被划分为 $P$ 个阶段（stages），每个阶段分配到一个设备上。数据在阶段之间以\textbf{隐藏状态}（hidden states）的形式传递。
+\end{definition}
+
+\subsection{Naive Pipeline（朴素流水线）}
+
+最简单的实现方式是将每一层放到不同的 GPU 上，隐藏状态在层间传递：
+
+\begin{lstlisting}[language=Python, caption={PyTorch 流水线并行的基本用法}]
+from torch.distributed.pipeline.sync import Pipe
+
+model = nn.Sequential(
+    nn.Linear(512, 512).to('cuda:0'),
+    nn.ReLU().to('cuda:0'),
+    nn.Linear(512, 512).to('cuda:1'),
+    nn.ReLU().to('cuda:1'),
+)
+
+model = Pipe(model, chunks=8)  # split batch into 8 micro-batches
+output = model(x)
+\end{lstlisting}
+
+\begin{warningbox}[朴素流水线的问题]
+如果每个阶段串行处理整个 batch，那么在任一时刻只有一个 GPU 在工作，其余 GPU 全部空闲。这完全没有提升吞吐量——我们只是把计算搬到了不同的 GPU 上，但没有实现并行。
+\end{warningbox}
+
+\subsection{Micro-batching 与 Pipeline Bubble}
+
+解决方案是\vocabterm{micro-batching}{微批次}：将一个大 batch 拆分成多个小的 micro-batch，使得多个阶段可以\textbf{同时处理不同的 micro-batch}。
+
+% ── TikZ 图 5：流水线并行时间线 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    fwd/.style={rectangle, rounded corners=2pt, fill=#1!30, draw=#1, minimum height=0.65cm, font=\tiny\bfseries, text=textmain, inner xsep=3pt},
+    fwd/.default=defblue,
+    bwd/.style={rectangle, rounded corners=2pt, fill=#1!30, draw=#1, minimum height=0.65cm, font=\tiny\bfseries, text=textmain, inner xsep=3pt},
+    bwd/.default=thmgreen,
+    bubble/.style={rectangle, rounded corners=2pt, fill=textmuted!10, draw=textmuted!30, minimum height=0.65cm, font=\tiny\itshape, text=textmuted, inner xsep=3pt, pattern=north east lines, pattern color=textmuted!15},
+    stlabel/.style={font=\small\bfseries, color=defblue}
+]
+
+% Stage labels
+\node[stlabel] at (-1.2, 2.4) {\text{Stage 0}};
+\node[stlabel] at (-1.2, 1.6) {\text{Stage 1}};
+\node[stlabel] at (-1.2, 0.8) {\text{Stage 2}};
+\node[stlabel] at (-1.2, 0.0) {\text{Stage 3}};
+
+% Time axis
+\draw[-Stealth, thick, draw=textmuted] (0, -0.8) -- (14.5, -0.8) node[right, font=\small, color=textmuted] {\text{时间}};
+
+% ── Forward passes ──
+% Stage 0: F0 F1 F2 F3
+\node[fwd=defblue] (f00) at (0.6, 2.4) {F0};
+\node[fwd=defblue] (f01) at (1.6, 2.4) {F1};
+\node[fwd=defblue] (f02) at (2.6, 2.4) {F2};
+\node[fwd=defblue] (f03) at (3.6, 2.4) {F3};
+
+% Stage 1: _  F0 F1 F2 F3
+\node[bubble] at (0.6, 1.6) {};
+\node[fwd=exorange] (f10) at (1.6, 1.6) {F0};
+\node[fwd=exorange] (f11) at (2.6, 1.6) {F1};
+\node[fwd=exorange] (f12) at (3.6, 1.6) {F2};
+\node[fwd=exorange] (f13) at (4.6, 1.6) {F3};
+
+% Stage 2:
+\node[bubble] at (0.6, 0.8) {};
+\node[bubble] at (1.6, 0.8) {};
+\node[fwd=vocabpurple] (f20) at (2.6, 0.8) {F0};
+\node[fwd=vocabpurple] (f21) at (3.6, 0.8) {F1};
+\node[fwd=vocabpurple] (f22) at (4.6, 0.8) {F2};
+\node[fwd=vocabpurple] (f23) at (5.6, 0.8) {F3};
+
+% Stage 3:
+\node[bubble] at (0.6, 0.0) {};
+\node[bubble] at (1.6, 0.0) {};
+\node[bubble] at (2.6, 0.0) {};
+\node[fwd=redprimary] (f30) at (3.6, 0.0) {F0};
+\node[fwd=redprimary] (f31) at (4.6, 0.0) {F1};
+\node[fwd=redprimary] (f32) at (5.6, 0.0) {F2};
+\node[fwd=redprimary] (f33) at (6.6, 0.0) {F3};
+
+% ── Backward passes ──
+% Stage 3: B0 B1 B2 B3
+\node[bwd=redprimary] (b30) at (7.6, 0.0) {B0};
+\node[bwd=redprimary] (b31) at (8.6, 0.0) {B1};
+\node[bwd=redprimary] (b32) at (9.6, 0.0) {B2};
+\node[bwd=redprimary] (b33) at (10.6, 0.0) {B3};
+
+% Stage 2:
+\node[bwd=vocabpurple] (b20) at (8.6, 0.8) {B0};
+\node[bwd=vocabpurple] (b21) at (9.6, 0.8) {B1};
+\node[bwd=vocabpurple] (b22) at (10.6, 0.8) {B2};
+\node[bwd=vocabpurple] (b23) at (11.6, 0.8) {B3};
+
+% Stage 1:
+\node[bwd=exorange] (b10) at (9.6, 1.6) {B0};
+\node[bwd=exorange] (b11) at (10.6, 1.6) {B1};
+\node[bwd=exorange] (b12) at (11.6, 1.6) {B2};
+\node[bwd=exorange] (b13) at (12.6, 1.6) {B3};
+
+% Stage 0:
+\node[bwd=defblue] (b00) at (10.6, 2.4) {B0};
+\node[bwd=defblue] (b01) at (11.6, 2.4) {B1};
+\node[bwd=defblue] (b02) at (12.6, 2.4) {B2};
+\node[bwd=defblue] (b03) at (13.6, 2.4) {B3};
+
+% Bubble labels
+\node[bubble, minimum width=1.2cm] at (5.1, 2.4) {};
+\node[bubble, minimum width=1.2cm] at (6.1, 2.4) {};
+\node[bubble, minimum width=1.2cm] at (7.1, 2.4) {};
+\node[bubble, minimum width=1.2cm] at (8.1, 2.4) {};
+\node[bubble, minimum width=1.2cm] at (9.1, 2.4) {};
+
+% Bubble annotation
+\draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick, draw=redprimary]
+    (4.5, 3.0) -- (10.0, 3.0) node[midway, above=6pt, font=\scriptsize\bfseries, color=redprimary] {Pipeline Bubble (\text{气泡})};
+
+\end{tikzpicture}
+\caption{4 阶段流水线并行的时间线（4 个 micro-batch）。F$i$ 表示第 $i$ 个 micro-batch 的前向传播，B$i$ 为反向传播。斜线填充区域为 pipeline bubble——GPU 空闲等待的时间。}
+\label{fig:ch12:pipeline-timeline}
+\end{figure}
+
+\begin{definition}{Pipeline Bubble / 流水线气泡}{ch12:def:bubble}
+\vocabterm{Pipeline bubble}{流水线气泡}是指流水线并行中 GPU 空闲等待的时间。对于 $P$ 个阶段、$m$ 个 micro-batch 的流水线，bubble 的时间占比为：
+\[
+\text{Bubble fraction} = \frac{P - 1}{m + P - 1}
+\]
+\end{definition}
+
+\begin{keypoint}
+减少 pipeline bubble 的关键是增大 micro-batch 数量 $m$。当 $m \gg P$ 时，bubble 占比趋近于零。但增大 $m$ 意味着减小每个 micro-batch 的大小，可能导致 GPU 利用率不足。实践中，$m \ge 4P$ 是一个常见的经验法则。
+\end{keypoint}
+
+\begin{example}{Pipeline Bubble 计算}{ch12:ex:bubble}
+假设使用 $P = 8$ 个阶段（即 8 张 GPU），$m = 32$ 个 micro-batch：
+\[
+\text{Bubble fraction} = \frac{8 - 1}{32 + 8 - 1} = \frac{7}{39} \approx 17.9\%
+\]
+这意味着约 18\% 的 GPU 时间被浪费在等待上。如果增加到 $m = 64$：
+\[
+\text{Bubble fraction} = \frac{7}{71} \approx 9.9\%
+\]
+\end{example}
+
+\begin{solution}
+一些高级流水线调度策略可以进一步减少 bubble：
+\begin{itemize}
+    \item \textbf{1F1B}（One Forward One Backward）：交替执行前向和反向，使稳态期 bubble 为零
+    \item \textbf{Interleaved Pipeline}：每个设备分配多个不连续的阶段，进一步减少 bubble
+    \item \textbf{Zero Bubble Pipeline}：通过将反向传播拆分为两部分（$\nabla_W$ 和 $\nabla_X$），在气泡中插入有用计算
+\end{itemize}
+\end{solution}
+
+
+% ============================================================
+\section{Tensor Parallelism / \cn{张量并行}}
+\label{sec:ch12-tensor}
+% ============================================================
+
+\vocabterm{Tensor parallelism}{张量并行}是将\textbf{单个层的权重矩阵}拆分到多个设备上的并行策略。与流水线并行按层切分不同，张量并行\textbf{在层内}进行拆分。
+
+\begin{definition}{Column Parallel / 列并行}{ch12:def:col-parallel}
+\vocabterm{Column parallel}{列并行}将权重矩阵按\textbf{列}切分，即输出维度被分割。每个设备计算输出的一部分。对于矩阵乘法 $Y = XW$：如果 $W \in \R^{d \times k}$ 被按列切分为 $[W_0, W_1, \ldots, W_{M-1}]$，其中 $W_i \in \R^{d \times (k/M)}$，则每个设备 $i$ 计算 $Y_i = X \cdot W_i \in \R^{B \times (k/M)}$，产生输出的一个分片。
+\end{definition}
+
+\begin{definition}{Row Parallel / 行并行}{ch12:def:row-parallel}
+\vocabterm{Row parallel}{行并行}将权重矩阵按\textbf{行}切分，即输入维度被分割。每个设备计算的是输出的一个\textbf{部分和}。对于 $Y = XW$，当 $W$ 按行切分时，每个设备的输出 $Y_i = X_i \cdot W_i$ 只是完整结果的一部分，需要通过 \textbf{All-Reduce} 求和得到最终结果。
+\end{definition}
+
+
+\subsection{MLP 张量并行}
+
+对于一个两层 MLP（$W^{\text{up}}$ 和 $W^{\text{down}}$，中间有激活函数），张量并行的最优拆分方式是：\textbf{列并行}（$W^{\text{up}}$）$\to$ 激活函数 $\to$ \textbf{行并行}（$W^{\text{down}}$）。
+
+% ── TikZ 图 6：MLP 张量并行 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    mat/.style={rectangle, rounded corners=3pt, draw=#1, fill=#1!12, minimum width=2cm, minimum height=1.2cm, font=\small, text=textmain, align=center},
+    mat/.default=defblue,
+    vec/.style={rectangle, rounded corners=2pt, draw=#1, fill=#1!15, minimum width=1.6cm, minimum height=0.6cm, font=\scriptsize, text=textmain, align=center},
+    vec/.default=defblue,
+    op/.style={circle, draw=redprimary, fill=redprimary!10, minimum size=0.8cm, font=\scriptsize\bfseries, text=redprimary},
+    arrow/.style={-Stealth, thick, draw=textmuted!60},
+    devarrow/.style={-Stealth, thick, draw=#1!70},
+    devlabel/.style={font=\tiny\bfseries, color=#1},
+    seclabel/.style={font=\scriptsize\bfseries, color=redprimary}
+]
+
+% Input
+\node[vec=textmain] (input) at (0, 0) {$\mathbf{x} \in \R^{d}$};
+\node[seclabel] at (0, 0.7) {\text{输入（复制）}};
+
+% W_up column split
+\node[mat=defblue] (w0) at (3.0, 1.2) {$W^{\text{up}}_0$};
+\node[mat=thmgreen] (w1) at (3.0, -1.2) {$W^{\text{up}}_1$};
+\node[devlabel=defblue] at (4.4, 1.8) {GPU 0};
+\node[devlabel=thmgreen] at (4.4, -0.6) {GPU 1};
+
+\draw[devarrow=defblue] (input.east) -- (w0.west);
+\draw[devarrow=thmgreen] (input.east) -- (w1.west);
+\node[seclabel] at (3.0, 2.2) {\text{列并行}};
+
+% Activation
+\node[vec=defblue] (h0) at (5.5, 1.2) {$\sigma(h_0)$};
+\node[vec=thmgreen] (h1) at (5.5, -1.2) {$\sigma(h_1)$};
+
+\draw[arrow] (w0.east) -- (h0.west);
+\draw[arrow] (w1.east) -- (h1.west);
+
+% W_down row split
+\node[mat=defblue] (wd0) at (8.0, 1.2) {$W^{\text{down}}_0$};
+\node[mat=thmgreen] (wd1) at (8.0, -1.2) {$W^{\text{down}}_1$};
+
+\draw[arrow] (h0.east) -- (wd0.west);
+\draw[arrow] (h1.east) -- (wd1.west);
+\node[seclabel] at (8.0, 2.2) {\text{行并行}};
+
+% Partial results
+\node[vec=defblue] (y0) at (10.5, 1.2) {$y_0$};
+\node[vec=thmgreen] (y1) at (10.5, -1.2) {$y_1$};
+
+\draw[arrow] (wd0.east) -- (y0.west);
+\draw[arrow] (wd1.east) -- (y1.west);
+
+% All-Reduce
+\node[op] (ar) at (12.5, 0) {$\Sigma$};
+\draw[devarrow=defblue] (y0.east) -- (ar.north west);
+\draw[devarrow=thmgreen] (y1.east) -- (ar.south west);
+
+% Output
+\node[vec=redprimary] (output) at (14.5, 0) {$y$};
+\draw[arrow] (ar.east) -- (output.west);
+\node[seclabel] at (12.5, 0.8) {All-Reduce};
+
+\end{tikzpicture}
+\caption{MLP 张量并行切分方案（2 个 GPU 为例）。$W^{\text{up}}$ 按列切分，每个 GPU 计算输出的一部分并独立应用激活函数；$W^{\text{down}}$ 按行切分，每个 GPU 计算部分和，最后通过 All-Reduce 求和。整个 MLP 只需要\textbf{一次 All-Reduce}。}
+\label{fig:ch12:mlp-tp}
+\end{figure}
+
+\textbf{为什么这个分片方案是最优的？}
+
+关键观察是：
+\begin{itemize}
+    \item 列并行将 $W^{\text{up}}$ 的\textbf{输出维度}切分，产生分片的隐藏状态 $h = [h_0, h_1, \ldots]$
+    \item 激活函数（如 SiLU/GeLU）是逐元素操作，可以在分片的隐藏状态上\textbf{独立执行}，无需通信
+    \item 行并行将 $W^{\text{down}}$ 的\textbf{输入维度}切分——恰好与分片的隐藏状态对应
+    \item 每个设备计算一个部分和，通过 All-Reduce 求和即可得到完整输出
+\end{itemize}
+
+行并行的核心数学关系：
+\begin{align}
+y &= h \cdot W^{\text{down}} \nonumber \\
+  &= [h_0, h_1] \cdot \begin{bmatrix} W^{\text{down}}_0 \\ W^{\text{down}}_1 \end{bmatrix} \nonumber \\
+  &= h_0 \cdot W^{\text{down}}_0 + h_1 \cdot W^{\text{down}}_1 \nonumber \\
+  &= y_0 + y_1 \label{eq:ch12:row-parallel}
+\end{align}
+
+\begin{remark}
+任何其他分片方案都会在激活函数处引入额外的集合通信。例如，如果 $W^{\text{up}}$ 按行切分，则需要先 All-Reduce 得到完整的 $h$ 才能应用激活函数，然后再按列切分 $W^{\text{down}}$——这需要\textbf{两次}通信而非一次。
+\end{remark}
+
+对于 \textbf{SwiGLU} 风格的 MLP（含 gate 机制），方案类似：$W_{\text{gate}}$ 和 $W_{\text{up}}$ 都按列切分，逐元素乘积在分片的 $F$ 维度上独立执行，然后 $W_{\text{down}}$ 按行切分并 All-Reduce。
+
+\begin{lstlisting}[language=Python, caption={张量并行 MLP 的完整实现}]
+class TensorParallelMLP(nn.Module):
+    """
+    Column parallel -> activation -> row parallel
+    requires only one all-reduce.
+    """
+    def __init__(self, d_model, d_ff, world_size, rank):
+        super().__init__()
+        assert d_model % world_size == 0
+        assert d_ff % world_size == 0
+        self.fc1 = ColumnParallelLinear(
+            d_model, d_ff, world_size, rank
+        )
+        self.fc2 = RowParallelLinear(
+            d_ff, d_model, world_size, rank
+        )
+
+    def forward(self, x):
+        x = self.fc1(x)      # (batch, seq, d_ff // world_size)
+        x = F.silu(x)        # activation on sharded dim
+        x = self.fc2(x)      # (batch, seq, d_model), all-reduced
+        return x
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={列并行和行并行的 PyTorch 实现}]
+class ColumnParallelLinear(nn.Module):
+    """Column parallel: split output dim across devices."""
+    def __init__(self, in_features, out_features, world_size, rank):
+        super().__init__()
+        self.out_per_rank = out_features // world_size
+        self.linear = nn.Linear(
+            in_features, self.out_per_rank,
+            bias=False, device=f"cuda:{rank}"
+        )
+
+    def forward(self, x):
+        return self.linear(x)  # local compute, no comm
+
+
+class RowParallelLinear(nn.Module):
+    """Row parallel: split input dim, all-reduce output."""
+    def __init__(self, in_features, out_features, world_size, rank):
+        super().__init__()
+        self.in_per_rank = in_features // world_size
+        self.linear = nn.Linear(
+            self.in_per_rank, out_features,
+            bias=False, device=f"cuda:{rank}"
+        )
+
+    def forward(self, x):
+        partial = self.linear(x)
+        dist.all_reduce(partial, op=dist.ReduceOp.SUM)
+        return partial
+\end{lstlisting}
+
+
+\subsection{Attention 张量并行}
+
+对于 Multi-Head Attention，张量并行的切分非常自然：\textbf{每个设备处理一部分注意力头}。由于注意力头之间是\textbf{完全独立}的，头间的切分不需要任何通信。
+
+\begin{itemize}
+    \item \textbf{QKV 投影}：列并行——每个设备只计算自己负责的那些头的 Q、K、V
+    \item \textbf{注意力计算}：完全独立——每个设备在本地头上执行 Scaled Dot-Product Attention
+    \item \textbf{输出投影}：行并行——每个设备计算部分和，通过 All-Reduce 求和
+\end{itemize}
+
+整个 Attention 层也只需要\textbf{一次 All-Reduce}（在输出投影处），与 MLP 相同。
+
+% ── TikZ 图 7：Attention 张量并行 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    block/.style={rectangle, rounded corners=3pt, draw=#1, fill=#1!12, minimum width=2.2cm, minimum height=0.8cm, font=\scriptsize\bfseries, text=textmain, align=center},
+    block/.default=defblue,
+    op/.style={circle, draw=redprimary, fill=redprimary!10, minimum size=0.7cm, font=\tiny\bfseries, text=redprimary},
+    arrow/.style={-Stealth, thick, draw=textmuted!60},
+    devarrow/.style={-Stealth, thick, draw=#1!70},
+    devbox/.style={rectangle, rounded corners=5pt, draw=#1, fill=#1!15, dashed, inner sep=8pt},
+    label/.style={font=\scriptsize\bfseries, color=#1}
+]
+
+% GPU 0 box
+\begin{scope}[local bounding box=gpu0box]
+    \node[block=defblue] (qkv0) at (0, 1.5) {QKV Proj\\(\text{Head 0--3})};
+    \node[block=defblue] (attn0) at (3.5, 1.5) {Attention\\(\text{Head 0--3})};
+    \node[block=defblue] (out0) at (7, 1.5) {Out Proj\\(\text{行并行})};
+    \draw[arrow] (qkv0.east) -- (attn0.west);
+    \draw[arrow] (attn0.east) -- (out0.west);
+\end{scope}
+\node[devbox=defblue, fit=(qkv0)(attn0)(out0)] {};
+\node[label=defblue] at (3.5, 2.7) {GPU 0 (\text{Head 0--3})};
+
+% GPU 1 box
+\begin{scope}[local bounding box=gpu1box]
+    \node[block=thmgreen] (qkv1) at (0, -0.5) {QKV Proj\\(\text{Head 4--7})};
+    \node[block=thmgreen] (attn1) at (3.5, -0.5) {Attention\\(\text{Head 4--7})};
+    \node[block=thmgreen] (out1) at (7, -0.5) {Out Proj\\(\text{行并行})};
+    \draw[arrow] (qkv1.east) -- (attn1.west);
+    \draw[arrow] (attn1.east) -- (out1.west);
+\end{scope}
+\node[devbox=thmgreen, fit=(qkv1)(attn1)(out1)] {};
+\node[label=thmgreen] at (3.5, -1.7) {GPU 1 (\text{Head 4--7})};
+
+% Input
+\node[block=textmain, minimum width=1.6cm] (inp) at (-2.8, 0.5) {$\mathbf{X}$\\(\text{复制})};
+\draw[devarrow=defblue] (inp.north east) -- (qkv0.west);
+\draw[devarrow=thmgreen] (inp.south east) -- (qkv1.west);
+
+% All-Reduce
+\node[op] (ar) at (9.2, 0.5) {$\Sigma$};
+\draw[devarrow=defblue] (out0.east) -- (ar.north west);
+\draw[devarrow=thmgreen] (out1.east) -- (ar.south west);
+
+% Output
+\node[block=redprimary, minimum width=1.6cm] (outp) at (11.2, 0.5) {$\mathbf{Y}$};
+\draw[arrow] (ar.east) -- (outp.west);
+
+% Labels
+\node[font=\tiny\itshape, color=textmuted] at (0, 3.3) {\text{列并行}};
+\node[font=\tiny\itshape, color=textmuted] at (3.5, 3.3) {\text{无通信}};
+\node[font=\tiny\itshape, color=textmuted] at (7, 3.3) {\text{行并行}};
+\node[font=\tiny\bfseries, color=redprimary] at (9.2, 1.3) {All-Reduce};
+
+\end{tikzpicture}
+\caption{Attention 层的张量并行（2 个 GPU、8 头为例）。每个 GPU 负责一半的注意力头。QKV 投影为列并行，注意力计算完全独立（无通信），输出投影为行并行，最终一次 All-Reduce 即可。}
+\label{fig:ch12:attn-tp}
+\end{figure}
+
+\begin{lstlisting}[language=Python, caption={Attention 张量并行的 PyTorch 实现}]
+class TensorParallelAttention(nn.Module):
+    def __init__(self, d_model, num_heads, world_size, rank):
+        super().__init__()
+        assert num_heads % world_size == 0
+        self.num_heads_per_rank = num_heads // world_size
+        self.head_dim = d_model // num_heads
+
+        # Column parallel for QKV (local heads only)
+        self.qkv = ColumnParallelLinear(
+            d_model, 3 * d_model, world_size, rank
+        )
+        # Row parallel for output projection
+        self.out_proj = RowParallelLinear(
+            d_model, d_model, world_size, rank
+        )
+
+    def forward(self, x):
+        batch, seq_len, _ = x.shape
+        qkv = self.qkv(x)
+        qkv = qkv.reshape(
+            batch, seq_len, 3,
+            self.num_heads_per_rank, self.head_dim
+        )
+        q, k, v = qkv.unbind(dim=2)
+
+        # Local attention on local heads
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        attn_out = F.scaled_dot_product_attention(q, k, v)
+        attn_out = attn_out.transpose(1, 2).reshape(
+            batch, seq_len, -1
+        )
+        return self.out_proj(attn_out)  # all-reduce inside
+\end{lstlisting}
+
+
+\subsection{Transformer 层的完整张量并行}
+
+将 MLP-TP 和 Attention-TP 组合，一个完整的 Transformer 层需要：
+\begin{enumerate}
+    \item Attention 层：1 次 All-Reduce
+    \item MLP 层：1 次 All-Reduce
+\end{enumerate}
+
+因此每个 Transformer 层共需要 \textbf{2 次 All-Reduce}。这是张量并行的主要通信开销。由于 All-Reduce 需要高带宽、低延迟的互联，张量并行通常只在\textbf{同一节点内}（通过 NVLink 连接的 GPU）使用。
+
+\begin{keypoint}
+FSDP 和张量并行可以有效组合使用：
+\begin{itemize}
+    \item 分片 batch 维度 $B$（FSDP）减少 All-Gather 的数据量
+    \item 分片 FFN 维度 $F$（TP）减少 FSDP 的通信开销
+    \item 典型配置：节点内 TP（如 8 路），节点间 FSDP + PP
+\end{itemize}
+\end{keypoint}
+
+
+\subsection{TP + PP + DP 的综合配置}
+
+\begin{templatebox}[典型并行配置（以 Llama 70B 为例）]
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{维度} & \textbf{方案} & \textbf{典型值} \\
+\midrule
+TP & 节点内 NVLink（同机 GPU 间） & 8 路 \\
+PP & 跨节点（不同机器间） & 4--8 路 \\
+DP/FSDP & 跨节点（最外层） & 16--64 路 \\
+\midrule
+\multicolumn{2}{@{}l}{\textbf{总 GPU 数}} & 512--4096 \\
+\bottomrule
+\end{tabularx}
+
+\textbf{通信拓扑}：TP 使用 NVLink（900\,GB/s）；PP 使用节点间 InfiniBand（400\,Gb/s），但通信量小（只传隐藏状态）；DP/FSDP 使用 InfiniBand，通信量较大（梯度同步）但可与计算重叠。
+\end{templatebox}
+
+
+% ============================================================
+\section*{Chapter Summary / \cn{本章小结}}
+% ============================================================
+
+\begin{examtip}[本章核心概念总结]
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{并行策略} & \textbf{核心思想} & \textbf{通信原语} \\
+\midrule
+DDP & 每 GPU 完整模型，拆分 batch & All-Reduce \\
+ZeRO Stage 1 & 分片优化器状态 & RS + AG \\
+ZeRO Stage 2 & 分片优化器状态 + 梯度 & RS + AG \\
+ZeRO Stage 3 (FSDP) & 分片全部训练状态 & RS + AG \\
+Pipeline Parallel & 按层切分模型 & P2P Send/Recv \\
+Tensor Parallel & 在层内切分权重矩阵 & All-Reduce \\
+\bottomrule
+\end{tabularx}
+\vspace{0.5em}
+
+\textbf{记忆要点}：
+\begin{itemize}
+    \item All-Reduce = Reduce-Scatter + All-Gather，通信量与设备数无关
+    \item ZeRO Stage 1/2/3 的通信量相同（均等于一次 All-Reduce），区别仅在于内存节省
+    \item Pipeline bubble $= (P-1)/(m+P-1)$，增大 $m$ 可减小 bubble
+    \item MLP-TP：列并行 $\to$ 激活 $\to$ 行并行，只需 1 次 All-Reduce
+    \item Attention-TP：按头切分，注意力计算无通信，只需 1 次 All-Reduce
+    \item 典型配置：节点内 TP，跨节点 PP + DP/FSDP
+\end{itemize}
+\end{examtip}
+
+
+% ============================================================
+% 练习题
+% ============================================================
+\section*{Exercises / \cn{练习}}
+
+\begin{exercise}{集合通信基础}{ch12:exer:collectives}
+证明 All-Reduce 可以分解为 Reduce-Scatter 后接 All-Gather，并说明为什么 Ring 拓扑下两者的总通信量为 $2 \cdot \frac{M-1}{M} \cdot N$。
+\end{exercise}
+
+\begin{exercise}{ZeRO 内存分析}{ch12:exer:zero}
+对于一个 13B 参数模型，使用 fp16 混合精度和 Adam 优化器：
+\begin{enumerate}[label=(\alph*)]
+    \item 计算 DDP 中每个 GPU 所需的参数/优化器内存
+    \item 计算 ZeRO Stage 1/2/3 在 $M = 16$ 个 GPU 上各自的内存需求
+    \item 如果每张 GPU 有 80\,GB 显存，预留 30\,GB 给激活值，哪些配置可行？
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}{Pipeline Bubble 优化}{ch12:exer:pipeline}
+考虑一个 32 层模型，分成 $P = 8$ 个阶段。
+\begin{enumerate}[label=(\alph*)]
+    \item 至少需要多少个 micro-batch 才能使 bubble 占比低于 10\%？
+    \item 如果改为 $P = 4$ 个阶段但每阶段有更多层，bubble 如何变化？讨论这种取舍。
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}{张量并行通信分析}{ch12:exer:tp-comm}
+对于一个 Transformer 层（$d_{\text{model}} = 8192$, $d_{\text{ff}} = 28672$, 64 头），使用 8 路张量并行（fp16）：
+\begin{enumerate}[label=(\alph*)]
+    \item MLP 层的 All-Reduce 需要传输多少字节？
+    \item Attention 层的 All-Reduce 呢？
+    \item 如果 NVLink 带宽为 900\,GB/s，一次 All-Reduce 最少需要多少时间？
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}{综合设计}{ch12:exer:design}
+你需要训练一个 70B 参数的 LLM，拥有 512 张 A100 (80\,GB) GPU（64 个节点，每节点 8 张 GPU）。设计一个并行策略，指定 TP、PP、DP 各自的并行度，并分析：
+\begin{enumerate}[label=(\alph*)]
+    \item 每张 GPU 的参数内存需求
+    \item 通信瓶颈在哪里
+    \item 预计的 pipeline bubble 比例（假设使用 64 个 micro-batch）
+\end{enumerate}
+\end{exercise}

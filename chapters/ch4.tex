@@ -1,0 +1,1517 @@
+% ============================================================
+% 第4章 现代 Transformer 语言模型 / The Modern Transformer LM
+% Source: Notion notes "The modern transformer LM" section
+% ============================================================
+
+\chapter{The Modern Transformer LM / \cn{现代 Transformer 语言模型}}
+\label{ch4:main}
+
+\begin{examtip}[本章知识要点]
+本章是全书最核心的一章，完整覆盖现代 Transformer 语言模型的架构、实现细节和计算账本：
+\begin{itemize}
+  \item \textbf{架构}：Token Embedding、Pre-Norm 残差结构、Multi-Head Attention（含 GQA）、SwiGLU FFN、最终层归一化与 Unembedding
+  \item \textbf{实现细节}：\texttt{masked\_fill}、RoPE 缓存策略、GQA 实现、Flash Attention 调用
+  \item \textbf{参数计算}：模型参数量公式 $2VD + 12LD^2$
+  \item \textbf{激活值内存}：每层 $14BSD + BNS^2$
+  \item \textbf{FLOPs}：前向传播 $\approx 6ND$、反向传播 $\approx 2\times$ 前向
+  \item \textbf{推理内存}：模型权重 + KV 缓存 + 峰值激活
+  \item \textbf{训练内存}：权重 + 优化器状态 + 梯度 + 激活
+  \item \textbf{注意力变体}：标准注意力、滑动窗口、稀疏注意力
+\end{itemize}
+\end{examtip}
+
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch4:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+Token Embedding & 词元嵌入 & 将离散 token 映射为连续向量 \\
+Pre-Norm & 前置归一化 & 在子层之前而非之后进行归一化 \\
+RMSNorm & 均方根归一化 & 只做缩放不做偏移的归一化 \\
+Residual Connection & 残差连接 & 将输入直接加到输出上 \\
+Multi-Head Attention (MHA) & 多头注意力 & 多个注意力头并行计算 \\
+Grouped Query Attention (GQA) & 分组查询注意力 & 多个 Q 头共享 K/V 头 \\
+Multi-Query Attention (MQA) & 多查询注意力 & 所有 Q 头共享一组 K/V \\
+RoPE & 旋转位置编码 & 通过旋转矩阵编码相对位置 \\
+SwiGLU & SwiGLU 激活 & Swish 门控线性单元 \\
+Causal Mask & 因果掩码 & 防止 token 关注未来位置 \\
+KV Cache & KV 缓存 & 推理时缓存历史 K/V 向量 \\
+Flash Attention & 闪存注意力 & IO 感知的高效注意力算法 \\
+Sliding Window Attention & 滑动窗口注意力 & 限制注意力范围为固定窗口 \\
+Unembedding & 反嵌入 & 将隐藏状态映射回词表维度 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{Notation / \cn{符号约定}}
+\label{ch4:sec:notation}
+% ============================================================
+
+在开始之前，我们统一本章使用的符号。这些符号将贯穿整个架构描述和计算分析。
+
+\begin{center}
+\begin{tabular}{@{}cl@{}}
+\toprule
+\tblhdr{符号} & \tblhdr{含义} \\
+\midrule
+$B$ & 批大小（batch 中序列的数量） \\
+$L$ & 层数（Transformer 层的总数） \\
+$T$ & 序列长度（需要生成的 token 数） \\
+$S$ & 序列长度（提供的上下文长度） \\
+$V$ & 词表大小 \\
+$D$ & 隐藏维度（hidden dimension） \\
+$H$ & 头维度（head dimension） \\
+$F$ & FFN 隐藏维度，通常 $F = \tfrac{8}{3}D$（SwiGLU）或 $F = 4D$ \\
+$N$ & Query 头数（number of query heads），满足 $N \times H = D$ \\
+$K$ & Key/Value 头数（在 GQA 中 $K < N$） \\
+$G$ & GQA 分组大小（group size），$G = N / K$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+
+% ============================================================
+\section{Architecture / \cn{整体架构}}
+\label{ch4:sec:architecture}
+% ============================================================
+
+现代 Transformer 语言模型的架构可以简洁地描述为：一个 \vocabterm{token embedding}{词元嵌入} 层，后接 $L$ 个相同结构的 Transformer 层，最后是一个 \vocabterm{unembedding}{反嵌入} 层。每个 Transformer 层包含两个子层——注意力（Attention）和前馈网络（FFN），均采用 \vocabterm{Pre-Norm}{前置归一化} 和 \vocabterm{residual connection}{残差连接}。
+
+% ── 整体架构图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={draw, rounded corners=3pt, minimum width=4.2cm, minimum height=0.9cm, align=center, thick},
+  arrow/.style={-{Stealth[length=5pt]}, thick},
+  node distance=0.5cm
+]
+  % Input
+  \node[block, fill=lightpurple] (embed) {Token Embedding\\$\mathbf{W}_e \in \R^{V \times D}$};
+
+  % Layer bracket
+  \node[block, fill=lightblue, above=of embed] (norm1) {RMSNorm (pre-attn)};
+  \node[block, fill=bgaccent, above=of norm1] (attn) {Multi-Head Attention\\(GQA + RoPE)};
+  \node[above=0.15cm of attn, font=\scriptsize, color=textmuted] (res1label) {$+ \text{ residual}$};
+  \node[block, fill=lightblue, above=0.4cm of attn] (norm2) {RMSNorm (pre-FFN)};
+  \node[block, fill=lightgreen, above=of norm2] (ffn) {SwiGLU FFN};
+  \node[above=0.15cm of ffn, font=\scriptsize, color=textmuted] (res2label) {$+ \text{ residual}$};
+
+  % Final
+  \node[block, fill=lightblue, above=0.6cm of ffn] (normf) {Final RMSNorm};
+  \node[block, fill=lightpurple, above=of normf] (unembed) {Unembedding\\$\mathbf{W}_u \in \R^{D \times V}$};
+
+  % Arrows
+  \draw[arrow] (embed) -- (norm1);
+  \draw[arrow] (norm1) -- (attn);
+  \draw[arrow] (attn) -- (norm2);
+  \draw[arrow] (norm2) -- (ffn);
+  \draw[arrow] (ffn) -- (normf);
+  \draw[arrow] (normf) -- (unembed);
+
+  % Layer brace
+  \draw[decorate, decoration={brace, amplitude=8pt, mirror}, thick, color=redprimary]
+    ([xshift=-2.8cm]norm1.south west) -- ([xshift=-2.8cm]ffn.north west)
+    node[midway, left=10pt, color=redprimary, font=\small, align=center] {$\times L$\\layers};
+
+  % Residual arrows
+  \draw[->, dashed, color=redprimary, thick]
+    ([xshift=2.5cm]norm1.south) -- ([xshift=2.5cm]norm1.south |- attn.east) -- (attn.east);
+  \draw[->, dashed, color=redprimary, thick]
+    ([xshift=2.5cm]norm2.south) -- ([xshift=2.5cm]norm2.south |- ffn.east) -- (ffn.east);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Token Embedding / \cn{词元嵌入}}
+\label{ch4:subsec:token-embedding}
+
+嵌入矩阵 $\mathbf{W}_e \in \R^{V \times D}$ 将每个 token（整数索引）映射为 $D$ 维的连续向量，得到初始隐藏状态：
+\begin{equation}
+\label{eq:ch4:embedding}
+\mathbf{X}^{(0)} = \mathbf{W}_e[\text{tokens}] \in \R^{B \times S \times D}
+\end{equation}
+
+\begin{remark}
+这里 $\mathbf{W}_e[\text{tokens}]$ 表示查表操作（table lookup）：对 batch 中每个序列的每个 token，取嵌入矩阵中对应行作为该 token 的初始表示。
+\end{remark}
+
+
+\subsection{Layer Loop / \cn{层循环}}
+\label{ch4:subsec:layer-loop}
+
+对每一层 $\ell \in \{0, 1, \dots, L-1\}$，执行以下操作：
+
+\subsubsection{Pre-Attention RMSNorm}
+
+\vocabterm{RMSNorm}{均方根归一化} 将 $\mathbf{X}^{(\ell)}$ 的每个元素除以其均方根（使隐藏状态具有单位 RMS），然后乘以可学习的缩放参数 $\gamma$：
+\begin{align}
+\label{eq:ch4:rmsnorm-attn}
+\bar{\mathbf{X}}^{(\ell)} &= \frac{\mathbf{X}^{(\ell)}}{\operatorname{RMS}(\mathbf{X}^{(\ell)}) + \epsilon} \odot \gamma_{\text{attn}}^{(\ell)} \\
+\operatorname{RMS}(\mathbf{X}) &= \sqrt{\frac{1}{D} \sum_{i=1}^{D} x_i^2}
+\end{align}
+
+\begin{remark}
+与 LayerNorm 相比，RMSNorm 省去了均值减除和偏置项。数学上它更简单，计算上它更快（少一次 reduce 操作），并且实践中效果几乎相同。详见 \S\ref{ch4:sec:rmsnorm}。
+\end{remark}
+
+\subsubsection{Q/K/V Projection / \cn{Q/K/V 投影}}
+
+每个头将归一化后的 $\bar{\mathbf{X}}^{(\ell)}$ 通过线性投影映射到较低维度的子空间。投影矩阵为 $\mathbf{W}_Q^{(\ell)} \in \R^{D \times D}$，$\mathbf{W}_K^{(\ell)} \in \R^{D \times KH}$，$\mathbf{W}_V^{(\ell)} \in \R^{D \times KH}$（其中 $H = D/N$）：
+\begin{equation}
+\label{eq:ch4:qkv}
+\mathbf{Q} = \bar{\mathbf{X}} \mathbf{W}_Q \in \R^{B \times T \times D}, \quad
+\mathbf{K} = \bar{\mathbf{X}} \mathbf{W}_K \in \R^{B \times S \times KH}, \quad
+\mathbf{V} = \bar{\mathbf{X}} \mathbf{W}_V \in \R^{B \times S \times KH}
+\end{equation}
+
+\begin{remark}
+可选步骤：\textbf{QK Norm}——对 Q 和 K 向量应用 RMSNorm，控制进入点积的向量幅度，防止注意力 softmax 失控。
+\end{remark}
+
+\subsubsection{Reshape and Transpose / \cn{变形与转置}}
+
+将隐藏维度展开为多头形式。对 Query：$D \to N \times H$；对 Key/Value：$KH \to K \times H$。然后交换序列长度维度和头数维度：
+\begin{align}
+\label{eq:ch4:reshape}
+\mathbf{Q} &\in \R^{B \times T \times D} \to \R^{B \times N \times T \times H} \\
+\mathbf{K} &\in \R^{B \times S \times KH} \to \R^{B \times K \times S \times H} \\
+\mathbf{V} &\in \R^{B \times S \times KH} \to \R^{B \times K \times S \times H}
+\end{align}
+
+\subsubsection{GQA Expansion / \cn{GQA 扩展}}
+
+在 \vocabterm{Grouped Query Attention}{分组查询注意力}（GQA）中，$K < N$，即 Key/Value 的头数少于 Query 的头数。需要将 K/V 头扩展（broadcast）以匹配 Q 头数：
+\begin{align}
+\label{eq:ch4:gqa-expand}
+\mathbf{K} &\in \R^{B \times K \times S \times H} \to \R^{B \times N \times S \times H} \\
+\mathbf{V} &\in \R^{B \times K \times S \times H} \to \R^{B \times N \times S \times H}
+\end{align}
+
+\begin{remark}
+扩展操作通过 \texttt{expand} 实现（不复制内存），每 $G = N/K$ 个 Q 头共享同一组 K/V 头。当 $K = N$ 时退化为标准 MHA；当 $K = 1$ 时退化为 MQA。
+\end{remark}
+
+\subsubsection{RoPE / \cn{旋转位置编码}}
+
+在每个位置 $m$ 对 Query 向量 $\mathbf{q}_m \in \R^H$（以及 Key 向量 $\mathbf{k}_m$）应用旋转：
+\begin{equation}
+\label{eq:ch4:rope-apply}
+\mathbf{q}_m \leftarrow \mathbf{R}_m \mathbf{q}_m, \quad \mathbf{k}_m \leftarrow \mathbf{R}_m \mathbf{k}_m
+\end{equation}
+其中旋转矩阵 $\mathbf{R}_m$ 是分块对角矩阵，对维度对 $i$（对应索引 $(2i, 2i+1)$），旋转角度为 $m\theta_i$，$\theta_i = \Theta^{-2i/H}$：
+\begin{equation}
+\label{eq:ch4:rope-matrix}
+\mathbf{R}_m = \begin{bmatrix}
+\ddots & & \\
+& \mathbf{R}_m^{(i)} & \\
+& & \ddots
+\end{bmatrix} \in \R^{H \times H}, \quad
+\mathbf{R}_m^{(i)} = \begin{bmatrix}
+\cos(m\theta_i) & -\sin(m\theta_i) \\
+\sin(m\theta_i) & \cos(m\theta_i)
+\end{bmatrix}
+\end{equation}
+
+超参数 $\Theta$ 控制基础旋转频率，$H$ 是头维度。详见 \S\ref{ch4:sec:rope}。
+
+\subsubsection{Attention Scores / \cn{注意力分数}}
+
+计算缩放点积注意力。除以 $\sqrt{H}$ 是因为如果不缩放，点积的幅度会随 $H$ 增长，导致 softmax 输入过大——产生过于尖锐的分布，对梯度更新产生抗性：
+\begin{equation}
+\label{eq:ch4:attn-scores}
+\mathbf{A} = \frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{H}} \in \R^{B \times N \times T \times S}
+\end{equation}
+
+应用 \vocabterm{causal mask}{因果掩码}，防止每个 token 关注未来的位置：
+\begin{equation}
+\label{eq:ch4:causal-mask}
+\mathbf{A}_{ij} \leftarrow \begin{cases}
+\mathbf{A}_{ij} & \text{if } j \leq i \\
+-\infty & \text{if } j > i
+\end{cases}
+\end{equation}
+
+应用 softmax 将分数转化为概率分布：
+\begin{equation}
+\label{eq:ch4:softmax}
+\mathbf{A} = \operatorname{softmax}(\mathbf{A}) = \frac{\exp(\mathbf{A}_{ij})}{\sum_{k=1}^{S} \exp(\mathbf{A}_{ik})}
+\end{equation}
+
+\begin{warningbox}[为什么要除以 $\sqrt{H}$]
+如果不做缩放，当 $H$ 较大时，$\mathbf{Q}\mathbf{K}^\top$ 的元素方差约为 $H$（假设 Q 和 K 的每个分量独立且方差为 1）。这意味着 softmax 的输入值很大，导致分布极端集中在某一个位置——梯度几乎为零，模型难以学习。除以 $\sqrt{H}$ 将方差归一化到 $O(1)$。
+\end{warningbox}
+
+\subsubsection{Attention Output / \cn{注意力输出}}
+
+用注意力权重对 Value 做加权求和：
+\begin{equation}
+\label{eq:ch4:attn-output}
+\mathbf{O} = \mathbf{A}\mathbf{V} \in \R^{B \times N \times T \times H}
+\end{equation}
+
+将多头输出拼接回原始维度：
+\begin{equation}
+\label{eq:ch4:reshape-back}
+\mathbf{O} \in \R^{B \times N \times T \times H} \to \R^{B \times T \times D}
+\end{equation}
+
+应用输出投影 $\mathbf{W}_O^{(\ell)} \in \R^{D \times D}$ 以混合不同头的信息：
+\begin{equation}
+\label{eq:ch4:output-proj}
+\mathbf{O}_{\text{proj}} = \mathbf{O} \mathbf{W}_O
+\end{equation}
+
+\subsubsection{Residual Connection (Attention) / \cn{残差连接（注意力）}}
+
+\begin{equation}
+\label{eq:ch4:residual-attn}
+\mathbf{X}^{(\ell)} \leftarrow \mathbf{X}^{(\ell)} + \mathbf{O}_{\text{proj}}
+\end{equation}
+
+% ── Multi-Head Attention 结构图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={draw, rounded corners=2pt, minimum height=0.7cm, align=center, thick, minimum width=1.8cm},
+  smallblock/.style={draw, rounded corners=2pt, minimum height=0.6cm, align=center, thick, minimum width=1.2cm},
+  arrow/.style={-{Stealth[length=4pt]}, thick},
+  node distance=0.4cm
+]
+  % Input
+  \node[font=\small] (input) {$\bar{\mathbf{X}}^{(\ell)} \in \R^{B \times S \times D}$};
+
+  % Q K V projections
+  \node[smallblock, fill=lightblue, above left=0.6cm and 1.5cm of input] (wq) {$\mathbf{W}_Q$};
+  \node[smallblock, fill=bgaccent, above=0.6cm of input] (wk) {$\mathbf{W}_K$};
+  \node[smallblock, fill=lightgreen, above right=0.6cm and 1.5cm of input] (wv) {$\mathbf{W}_V$};
+
+  % Reshape + RoPE
+  \node[smallblock, fill=lightpurple, above=of wq] (ropeq) {RoPE};
+  \node[smallblock, fill=lightpurple, above=of wk] (ropek) {RoPE};
+
+  % Labels
+  \node[above=0.1cm of ropeq, font=\scriptsize] {$\mathbf{Q} \in \R^{B \times N \times T \times H}$};
+  \node[above=0.1cm of ropek, font=\scriptsize] {$\mathbf{K} \in \R^{B \times K \times S \times H}$};
+  \node[above=0.1cm of wv, font=\scriptsize] (vlabel) {$\mathbf{V} \in \R^{B \times K \times S \times H}$};
+
+  % Attention
+  \node[block, fill=bgaccent, above=1.2cm of wk] (sdpa) {Scaled Dot-Product\\Attention};
+
+  % Output proj
+  \node[block, fill=lightblue, above=of sdpa] (wo) {$\mathbf{W}_O$ Output Projection};
+
+  \node[above=0.2cm of wo, font=\small] (output) {$\mathbf{O}_{\text{proj}} \in \R^{B \times T \times D}$};
+
+  % Arrows
+  \draw[arrow] (input) -- (wq);
+  \draw[arrow] (input) -- (wk);
+  \draw[arrow] (input) -- (wv);
+  \draw[arrow] (wq) -- (ropeq);
+  \draw[arrow] (wk) -- (ropek);
+  \draw[arrow] (ropeq) |- (sdpa);
+  \draw[arrow] (ropek) -- (sdpa);
+  \draw[arrow] (wv) |- (sdpa);
+  \draw[arrow] (sdpa) -- (wo);
+  \draw[arrow] (wo) -- (output);
+\end{tikzpicture}
+\end{center}
+
+
+\subsubsection{Pre-FFN RMSNorm}
+
+对更新后的 $\mathbf{X}^{(\ell)}$ 再次应用 RMSNorm（使用独立的缩放参数）：
+\begin{equation}
+\label{eq:ch4:rmsnorm-ffn}
+\bar{\mathbf{X}}^{(\ell)} = \frac{\mathbf{X}^{(\ell)}}{\operatorname{RMS}(\mathbf{X}^{(\ell)}) + \epsilon} \odot \gamma_{\text{ffn}}^{(\ell)}
+\end{equation}
+
+
+\subsubsection{SwiGLU FFN / \cn{SwiGLU 前馈网络}}
+
+\vocabterm{SwiGLU}{SwiGLU 激活} 前馈网络使用两个并行投影（gate 和 up），然后是一个 down 投影。
+
+Gate 投影和 Up 投影（扩展维度 $D \to F$）使用 $\mathbf{W}_{\text{up}}^{(\ell)} \in \R^{D \times F}$，$\mathbf{W}_{\text{gate}}^{(\ell)} \in \R^{D \times F}$：
+\begin{align}
+\label{eq:ch4:gate-up}
+\mathbf{U} &= \bar{\mathbf{X}} \mathbf{W}_{\text{up}} \\
+\mathbf{G} &= \bar{\mathbf{X}} \mathbf{W}_{\text{gate}}
+\end{align}
+
+SwiGLU 激活——Swish 门控乘以 Up 投影：
+\begin{align}
+\label{eq:ch4:swiglu}
+\operatorname{Swish}(\mathbf{G}) &= \mathbf{G} \odot \sigma(\mathbf{G}) = \mathbf{G} \odot \frac{1}{1 + e^{-\mathbf{G}}} \\
+\mathbf{H} &= \operatorname{Swish}(\mathbf{G}) \odot \mathbf{U} \in \R^{B \times T \times F}
+\end{align}
+
+Down 投影（压缩维度 $F \to D$）使用 $\mathbf{W}_{\text{down}}^{(\ell)} \in \R^{F \times D}$：
+\begin{equation}
+\label{eq:ch4:down-proj}
+\mathbf{F}_{\text{out}} = \mathbf{H} \mathbf{W}_{\text{down}}
+\end{equation}
+
+\subsubsection{Residual Connection (FFN) / \cn{残差连接（FFN）}}
+
+\begin{equation}
+\label{eq:ch4:residual-ffn}
+\mathbf{X}^{(\ell+1)} = \mathbf{X}^{(\ell)} + \mathbf{F}_{\text{out}}
+\end{equation}
+
+
+\subsection{Final Layer Norm / \cn{最终层归一化}}
+\label{ch4:subsec:final-norm}
+
+经过 $L$ 层之后，对最终的隐藏状态应用一次 RMSNorm：
+\begin{equation}
+\label{eq:ch4:final-norm}
+\mathbf{X}_{\text{final}} = \frac{\mathbf{X}^{(L)}}{\operatorname{RMS}(\mathbf{X}^{(L)}) + \epsilon} \odot \gamma_{\text{final}}
+\end{equation}
+
+
+\subsection{Unembedding / \cn{反嵌入}}
+\label{ch4:subsec:unembedding}
+
+将隐藏状态投影到词表维度，使用 $\mathbf{W}_u \in \R^{D \times V}$：
+\begin{equation}
+\label{eq:ch4:unembed}
+\mathbf{Z} = \mathbf{X}_{\text{final}} \mathbf{W}_u \in \R^{B \times T \times V}
+\end{equation}
+
+$\mathbf{Z}$ 中的每个元素是对应 token 在词表上的 \kw{logit}，经过 softmax 后得到下一个 token 的概率分布。
+
+\begin{keypoint}
+\textbf{现代 Transformer LM 的完整前向传播}：Token Embedding $\to$ $L$ 层 $\times$ (RMSNorm $\to$ Attention + Residual $\to$ RMSNorm $\to$ SwiGLU FFN + Residual) $\to$ Final RMSNorm $\to$ Unembedding。没有偏置项（no bias），归一化只有缩放（no shift），激活用 SwiGLU，位置编码用 RoPE。
+\end{keypoint}
+
+
+% ============================================================
+\section{Implementation Notes / \cn{实现细节}}
+\label{ch4:sec:impl}
+% ============================================================
+
+本节讨论将上述数学公式转化为 PyTorch 代码时的关键实现技巧。
+
+\subsection{Causal Mask via \texttt{masked\_fill}}
+
+应用因果掩码的标准做法是使用 \texttt{masked\_fill}：
+
+\begin{lstlisting}[language=Python, caption=因果掩码实现]
+# mask: True for positions that CAN be attended to
+# scores: pre-softmax attention scores
+scores.masked_fill(~mask, -torch.inf)
+\end{lstlisting}
+
+\begin{remark}
+注意约定：\texttt{mask} 中 \texttt{True} 表示\emph{可以}被关注的位置。\texttt{tensor.masked\_fill(mask, value)} 在 \texttt{mask} 为 \texttt{True} 的位置填充 \texttt{value}，所以需要取反（\texttt{\textasciitilde mask}）后填入 $-\infty$。
+\end{remark}
+
+
+\subsection{RoPE Cache / \cn{RoPE 缓存策略}}
+\label{ch4:subsec:rope-cache}
+
+我们需要对每个 (位置, 维度索引) 对 $(m, i)$ 预计算 $\cos(m\theta_i)$ 和 $\sin(m\theta_i)$。这可以在初始化时一次性完成：
+
+\begin{lstlisting}[language=Python, caption=RoPE 预计算]
+# Shape: (max_seq_len,)
+positions = torch.arange(max_seq_len, device=device)
+# Shape: (d_k // 2,)
+thetas = self.theta ** (
+    -torch.arange(0, d_k, 2, device=device) / d_k
+)
+# Shape: (max_seq_len, d_k // 2) -- broadcast
+angles = positions.unsqueeze(-1) * thetas.unsqueeze(0)
+\end{lstlisting}
+
+在实际应用旋转时，不需要显式构建 $2 \times 2$ 旋转矩阵做矩阵乘法。而是将旋转分解为偶数索引和奇数索引上的点积操作：
+
+\begin{lstlisting}[language=Python, caption=RoPE 高效实现]
+# Extract even/odd pairs by reshaping H -> (H/2, 2)
+x_pairs = x.reshape(*x.shape[:-1], -1, 2)
+x_even = x_pairs[..., 0]
+x_odd  = x_pairs[..., 1]
+
+# Apply 2D rotation via dot products
+x_out_even = x_even * cos - x_odd * sin
+x_out_odd  = x_even * sin + x_odd * cos
+
+# Interleave and flatten back to H
+output = torch.stack(
+    [x_out_even, x_out_odd], dim=-1
+).flatten(start_dim=-2)
+\end{lstlisting}
+
+\begin{remark}
+关键思路：$2 \times 2$ 旋转矩阵 $\begin{bmatrix} \cos\theta & -\sin\theta \\ \sin\theta & \cos\theta \end{bmatrix} \begin{bmatrix} x_{\text{even}} \\ x_{\text{odd}} \end{bmatrix}$ 等价于 $x_{\text{even}}' = x_{\text{even}} \cos\theta - x_{\text{odd}} \sin\theta$，$x_{\text{odd}}' = x_{\text{even}} \sin\theta + x_{\text{odd}} \cos\theta$。用 element-wise 运算代替矩阵乘法，GPU 效率更高。
+\end{remark}
+
+
+\subsection{Attention Implementation / \cn{注意力实现}}
+
+完整的注意力实现需要多次 \texttt{reshape} 和 \texttt{transpose} 操作：
+
+\begin{lstlisting}[language=Python, caption=注意力层完整实现]
+batch_size, seq_len, _ = x.shape
+x_norm = self.norm(x)
+
+# Project to Q, K, V
+qkv = self.qkv_proj(x_norm)  # (B, S, 3*D)
+qkv = qkv.reshape(
+    batch_size, seq_len, 3, self.num_heads, self.head_dim
+)
+q, k, v = qkv.unbind(dim=2)  # each: (B, S, N, H)
+
+# Transpose for attention: (B, N, S, H)
+q = q.transpose(1, 2)
+k = k.transpose(1, 2)
+v = v.transpose(1, 2)
+
+# Causal mask & attention
+causal_mask = torch.tril(
+    torch.ones(seq_len, seq_len)
+).bool()
+output = scaled_dot_product_attention(
+    q, k, v, causal_mask
+)  # (B, N, S, H)
+
+# Reshape back: (B, S, D)
+output = output.transpose(1, 2)
+output = output.reshape(batch_size, seq_len, d_model)
+output = self.out_proj(output)
+
+return x + output  # residual connection
+\end{lstlisting}
+
+其中缩放点积注意力的核心实现为：
+
+\begin{lstlisting}[language=Python, caption=缩放点积注意力]
+def scaled_dot_product_attention(q, k, v, mask):
+    """
+    q, k: (batch_size, ..., seq_len, d_k)
+    v:    (batch_size, ..., seq_len, d_v)
+    returns: (batch_size, ..., seq_len, d_v)
+    """
+    d_k = q.shape[-1]
+    scores = (q @ k.transpose(-2, -1)) / math.sqrt(d_k)
+    scores = scores.masked_fill(~mask, -torch.inf)
+    return softmax(scores, dim=-1) @ v
+\end{lstlisting}
+
+\begin{warningbox}[实现中的维度变化路径]
+注意维度变化的完整路径：\\
+$\text{(B, S, D)} \xrightarrow{\text{proj}} \text{(B, S, 3D)} \xrightarrow{\text{reshape}} \text{(B, S, 3, N, H)} \xrightarrow{\text{unbind}} \text{(B, S, N, H)} \xrightarrow{\text{transpose}} \text{(B, N, S, H)}$\\[0.5em]
+注意力计算后的恢复路径：\\
+$\text{(B, N, S, H)} \xrightarrow{\text{transpose}} \text{(B, S, N, H)} \xrightarrow{\text{reshape}} \text{(B, S, D)} \xrightarrow{W_O} \text{(B, S, D)}$
+\end{warningbox}
+
+
+% ============================================================
+\section{Accounting / \cn{计算账本}}
+\label{ch4:sec:accounting}
+% ============================================================
+
+本节系统地分析模型的参数量、激活值内存、计算量（FLOPs）以及训练/推理时的内存占用。这些是设计和部署大语言模型时最关键的工程考量。
+
+
+\subsection{Model Parameters / \cn{模型参数量}}
+\label{ch4:subsec:params}
+
+\begin{definition}{Transformer LM 参数量 / Parameter Count}{ch4:def:params}
+一个 $L$ 层 Transformer 语言模型的参数量由以下各部分组成：
+
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\tblhdr{组件} & \tblhdr{参数矩阵} & \tblhdr{参数量} \\
+\midrule
+Embedding & $(V, D)$ & $VD$ \\
+\midrule
+\multirow{4}{*}{Attention ($\times L$)} & $\mathbf{W}_Q$: $(D, D)$ & $D^2$ \\
+& $\mathbf{W}_K$: $(D, KH)$ & $DKH$ \\
+& $\mathbf{W}_V$: $(D, KH)$ & $DKH$ \\
+& $\mathbf{W}_O$: $(D, D)$ & $D^2$ \\
+\midrule
+\multirow{3}{*}{FFN ($\times L$)} & $\mathbf{W}_{\text{up}}$: $(D, F)$ & $DF$ \\
+& $\mathbf{W}_{\text{gate}}$: $(D, F)$ & $DF$ \\
+& $\mathbf{W}_{\text{down}}$: $(F, D)$ & $DF$ \\
+\midrule
+LayerNorm ($\times L$) & 每层 $2 \times D$（pre-attn + pre-FFN 各一个 $\gamma$） & $2D$ \\
+\midrule
+Final Norm & $D$ & $D$ \\
+\midrule
+Unembedding & $(D, V)$ & $DV$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+对于标准 MHA（$K = N$），Attention 总参数为 $2D^2 + 2DKH \approx 4D^2$。FFN 总参数为 $3DF$。
+
+总参数量：
+\begin{equation}
+\label{eq:ch4:total-params}
+\boxed{P = 2VD + L(4D^2 + 2D + 3DF) \approx 2VD + 12LD^2}
+\end{equation}
+最后一个近似使用了 $F = \tfrac{8}{3}D$（SwiGLU 的标准设置）。
+\end{definition}
+
+\begin{example}{参数量估算 / Parameter Count Estimation}{ch4:ex:param-count}
+以 LLaMA-2 7B 为例：$L = 32$，$D = 4096$，$V = 32000$，$F = 11008 \approx \tfrac{8}{3} \times 4096$。
+
+\begin{itemize}
+    \item Embedding + Unembedding：$2 \times 32000 \times 4096 = 262\text{M}$
+    \item 每层 Attention：$4 \times 4096^2 = 67\text{M}$
+    \item 每层 FFN：$3 \times 4096 \times 11008 = 135\text{M}$
+    \item 总计：$262\text{M} + 32 \times (67\text{M} + 135\text{M}) \approx 6.7\text{B}$
+\end{itemize}
+这与官方报告的约 7B 参数一致（差异来自 LayerNorm 参数和精确的 $F$ 值）。
+\end{example}
+
+% ── 参数量计算汇总图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+\begin{axis}[
+    ybar stacked,
+    bar width=20pt,
+    width=12cm, height=6cm,
+    ylabel={参数量占比 (\%)},
+    symbolic x coords={Embedding, Attention, FFN, Norm, Unembed},
+    xtick=data,
+    ymin=0, ymax=100,
+    area style,
+    enlarge x limits=0.2,
+    legend style={at={(0.5,-0.2)}, anchor=north, legend columns=3},
+    nodes near coords,
+    every node near coord/.append style={font=\scriptsize},
+    axis background/.style={fill=bgcard},
+]
+\addplot[fill=lightpurple, draw=vocabpurple] coordinates {
+    (Embedding, 3.9) (Attention, 0) (FFN, 0) (Norm, 0) (Unembed, 3.9)
+};
+\addplot[fill=lightblue, draw=defblue] coordinates {
+    (Embedding, 0) (Attention, 32.2) (FFN, 0) (Norm, 0) (Unembed, 0)
+};
+\addplot[fill=lightgreen, draw=thmgreen] coordinates {
+    (Embedding, 0) (Attention, 0) (FFN, 60.0) (Norm, 0) (Unembed, 0)
+};
+\legend{Embed/Unembed, Attention, FFN}
+\end{axis}
+\end{tikzpicture}
+\end{center}
+
+\begin{remark}
+从参数量分布可以看出：FFN 占据了约 60\% 的参数，Attention 占约 32\%，Embedding/Unembedding 共占约 8\%。这就是为什么 FFN 维度 $F$ 的选择（$4D$ vs $\tfrac{8}{3}D$）对总参数量有显著影响。
+\end{remark}
+
+
+\subsection{Model Activations / \cn{模型激活值}}
+\label{ch4:subsec:activations}
+
+训练时需要保存中间激活值用于反向传播梯度计算。每层的激活值包括：
+
+\begin{definition}{每层激活值 / Per-layer Activations}{ch4:def:activations}
+\textbf{Attention 部分}的激活值：$6BSD + BNS^2$
+\begin{itemize}
+    \item LayerNorm 输入：$(B, S, D)$
+    \item LayerNorm 输出：$(B, S, D)$
+    \item Q, K, V 输出：各 $(B, S, D)$（标准 MHA）和 $(B, S, KH)$（GQA）
+    \item 注意力分数矩阵：$(B, N, S, S)$
+    \item 注意力输出：$(B, S, D)$
+\end{itemize}
+
+\textbf{FFN 部分}的激活值：$2BSD + 2BSF \approx 8BSD$（取 $F = \tfrac{8}{3}D$）
+\begin{itemize}
+    \item LayerNorm 输入：$(B, S, D)$
+    \item Gate/Up 投影输出：各 $(B, S, F)$
+    \item Down 投影输出：$(B, S, D)$
+\end{itemize}
+
+每层总激活值：
+\begin{equation}
+\label{eq:ch4:activations}
+\boxed{\text{per-layer activations} = 14BSD + BNS^2}
+\end{equation}
+\end{definition}
+
+\begin{warningbox}[$S^2$ 项的影响]
+注意力分数矩阵的大小是 $B \times N \times S \times S$。当序列长度 $S$ 很大时，这个 $S^2$ 项会主导内存消耗。这正是 Flash Attention 要解决的问题——通过分块计算避免显式存储整个 $S \times S$ 矩阵。使用 Flash Attention 后，$S^2$ 项降为 $O(S)$。
+\end{warningbox}
+
+
+\subsection{FLOPs in Forward Pass / \cn{前向传播计算量}}
+\label{ch4:subsec:flops-forward}
+
+假设 prefill 阶段（$S = T$），矩阵乘法 $(B, S, D) \times (D, D)$ 的 FLOPs 为 $2BSD^2$（每个输出元素需要 $D$ 次乘法和 $D-1$ 次加法，约 $2D$ 次运算）。
+
+\begin{definition}{前向传播 FLOPs / Forward Pass FLOPs}{ch4:def:flops-fwd}
+\textbf{每层 Attention FLOPs}：$8BSD^2 + 4BS^2D$
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\tblhdr{操作} & \tblhdr{矩阵尺寸} & \tblhdr{FLOPs} \\
+\midrule
+$\mathbf{Q}$ 投影 & $(B,S,D) \times (D,D)$ & $2BSD^2$ \\
+$\mathbf{K}$ 投影 & $(B,S,D) \times (D,KH)$ & $2BSDKH \approx 2BSD^2$ \\
+$\mathbf{V}$ 投影 & $(B,S,D) \times (D,KH)$ & $2BSDKH \approx 2BSD^2$ \\
+$\mathbf{Q}\mathbf{K}^\top$ & $(B,N,S,H) \times (B,N,H,S)$ & $2BNS^2H = 2BS^2D$ \\
+$\mathbf{A}\mathbf{V}$ & $(B,N,S,S) \times (B,N,S,H)$ & $2BS^2D$ \\
+$\mathbf{O}$ 投影 & $(B,S,D) \times (D,D)$ & $2BSD^2$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{每层 FFN FLOPs}：$6BSDF \approx 16BSD^2$（取 $F = \tfrac{8}{3}D$）
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\tblhdr{操作} & \tblhdr{矩阵尺寸} & \tblhdr{FLOPs} \\
+\midrule
+Up 投影 & $(B,S,D) \times (D,F)$ & $2BSDF$ \\
+Gate 投影 & $(B,S,D) \times (D,F)$ & $2BSDF$ \\
+Down 投影 & $(B,S,F) \times (F,D)$ & $2BSDF$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{每层总 FLOPs}：
+\begin{equation}
+\label{eq:ch4:flops-per-layer}
+8BSD^2 + 4BS^2D + 16BSD^2 = 2BSD(12D + 2S)
+\end{equation}
+
+\textbf{Unembedding 层}：$(B,S,D) \times (D,V) \to 2BSDV$
+
+\textbf{完整前向传播 FLOPs}：
+\begin{equation}
+\label{eq:ch4:flops-total}
+\boxed{\text{FLOPs}_{\text{fwd}} = 2LBSD(12D + 2S) + 2BSDV \approx 2BSD(12LD + 2LS + V)}
+\end{equation}
+\end{definition}
+
+\begin{keypoint}
+\textbf{6$N$D 规则}：当序列长度 $S \ll D$（短序列情况）时，每层 FLOPs 约为 $24BSD^2$，整个模型约为 $24LBSD^2$。由于参数量 $P \approx 12LD^2$，前向传播 FLOPs $\approx 2BSP \approx 2 \times \text{tokens} \times P$。训练包括前向 + 反向（$\approx 3\times$ 前向），所以一次训练迭代的 FLOPs $\approx 6 \times \text{tokens} \times P = 6NP$（其中 $N$ 是 token 数）。这就是著名的 \kw{6ND 公式}。
+\end{keypoint}
+
+
+\subsection{FLOPs in Backward Pass / \cn{反向传播计算量}}
+\label{ch4:subsec:flops-backward}
+
+反向传播的 FLOPs 通常假设为前向传播的 \textbf{2 倍}。原因是对每个矩阵乘法 $Y = XW$，反向传播需要计算两个梯度：
+\begin{itemize}
+    \item 关于参数的梯度 $\partial \mathcal{L} / \partial W$：一次矩阵乘法
+    \item 关于输入的梯度 $\partial \mathcal{L} / \partial X$：一次矩阵乘法（这个梯度传给前一层）
+\end{itemize}
+
+因此一次完整训练迭代（前向 + 反向）的 FLOPs 约为前向的 $3$ 倍：
+\begin{equation}
+\label{eq:ch4:flops-train}
+\text{FLOPs}_{\text{train}} \approx 3 \times \text{FLOPs}_{\text{fwd}} \approx 6 \times \text{tokens} \times P
+\end{equation}
+
+
+\subsection{Inference Memory Use / \cn{推理内存占用}}
+\label{ch4:subsec:inference-memory}
+
+\begin{definition}{推理内存组成 / Inference Memory Breakdown}{ch4:def:inference-mem}
+推理时的总内存占用由三部分组成：
+
+\begin{equation}
+\label{eq:ch4:inference-mem}
+\boxed{\text{inference memory} = \underbrace{\text{model weights}}_{\text{模型权重}} + \underbrace{\text{KV cache}}_{\text{KV 缓存}} + \underbrace{\text{peak activations}}_{\text{峰值激活}}}
+\end{equation}
+
+\textbf{1. 模型权重}：参数量 $P = 2VD + 12LD^2$
+\begin{lstlisting}[language=Python, caption=计算模型参数量]
+num_params = sum(p.numel() for p in model.parameters())
+\end{lstlisting}
+
+\textbf{2. KV 缓存大小}：
+\begin{equation}
+\label{eq:ch4:kv-cache}
+\text{KV cache} = B \cdot S \cdot (KH) \cdot L \cdot 2
+\end{equation}
+其中因子 2 代表 K 和 V 各一份。
+
+\textbf{3. 峰值激活}（在 \texttt{torch.inference\_mode()} 下，中间结果立即释放，只需考虑单层的峰值）：
+\begin{itemize}
+    \item 层输入：$B \cdot S \cdot D$
+    \item K, Q, V 向量：$B \cdot S \cdot 3D$
+    \item 注意力矩阵：$B \cdot N \cdot S^2$（无 Flash Attention 时）
+    \item FFN 中间值：$B \cdot S \cdot F$
+\end{itemize}
+\end{definition}
+
+\begin{remark}
+内存占用的主导项取决于工作场景：
+\begin{itemize}
+    \item 在\textbf{小 batch + 短序列}时，模型权重占主导
+    \item 在\textbf{prefill 阶段 + 长序列}时，$S^2$ 注意力项（激活）占主导
+    \item 在\textbf{大 batch}时，KV 缓存和激活值共同增长
+\end{itemize}
+使用 Flash Attention 后，$S \times S$ 矩阵不会被显式构建——注意力激活从 $O(S^2)$ 降为 $O(S)$，使激活内存与序列长度线性增长。
+\end{remark}
+
+
+\subsection{Training Memory Use / \cn{训练内存占用}}
+\label{ch4:subsec:train-memory}
+
+\begin{definition}{训练内存组成 / Training Memory Breakdown}{ch4:def:train-mem}
+训练时的总内存占用由四部分组成：
+
+\begin{equation}
+\label{eq:ch4:train-mem}
+\boxed{\text{training memory} = \underbrace{\text{weights}}_{\text{权重}} + \underbrace{\text{optimizer states}}_{\text{优化器状态}} + \underbrace{\text{gradients}}_{\text{梯度}} + \underbrace{\text{activations}}_{\text{激活值}}}
+\end{equation}
+
+设模型有 $P$ 个参数：
+
+\textbf{1. 模型权重}：
+\begin{itemize}
+    \item FP32 master weights（全精度或混合精度训练）：$4P$ 字节
+    \item BF16 transient copy（混合精度前向传播用）：$2P$ 字节
+\end{itemize}
+
+\textbf{2. 优化器状态}（$2P$ 个状态值）：
+\begin{itemize}
+    \item Adam 的一阶矩和二阶矩在 FP32 下：$8P$ 字节
+\end{itemize}
+
+\textbf{3. 梯度}：$P$ 个值
+\begin{itemize}
+    \item FP32：$4P$ 字节
+    \item 即使在混合精度训练中，梯度也是在 BF16 下计算后累加到 FP32
+\end{itemize}
+
+\textbf{4. 激活值}：
+\begin{itemize}
+    \item 通常是内存占用最大的部分，依赖于 $B$, $S$, $D$, $L$
+    \item 每层 $14BSD + BNS^2$（无 Flash Attention）
+    \item 使用 Flash Attention 后，第二项变为 $BNS$，总激活内存与 $BS$（总 token 数）成线性关系
+    \item 反向传播需要这些激活值来计算梯度；可通过\textbf{梯度检查点}（gradient checkpointing）减少，代价是额外的重计算
+\end{itemize}
+\end{definition}
+
+% ── 内存占用汇总图表 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+\begin{axis}[
+    xbar stacked,
+    bar width=18pt,
+    width=12cm, height=5cm,
+    xlabel={内存（单位：$P$ 字节）},
+    symbolic y coords={Inference, Training},
+    ytick=data,
+    xmin=0, xmax=22,
+    enlarge y limits=0.5,
+    legend style={at={(0.5,-0.3)}, anchor=north, legend columns=4, font=\scriptsize},
+    axis background/.style={fill=bgcard},
+    nodes near coords,
+    every node near coord/.append style={font=\scriptsize},
+]
+\addplot[fill=lightblue, draw=defblue] coordinates {
+    (2,{Inference}) (6,{Training})
+};
+\addplot[fill=lightgreen, draw=thmgreen] coordinates {
+    (0,{Inference}) (8,{Training})
+};
+\addplot[fill=bgaccent, draw=exorange] coordinates {
+    (0,{Inference}) (4,{Training})
+};
+\addplot[fill=lightpurple, draw=vocabpurple] coordinates {
+    (0,{Inference}) (0,{Training})
+};
+\legend{Weights, Optimizer States, Gradients, Activations}
+\end{axis}
+\end{tikzpicture}
+\end{center}
+
+\begin{remark}
+以混合精度训练为例，固定开销约为 $6P + 8P + 4P = 18P$ 字节。对于 7B 模型，仅权重 + 优化器 + 梯度就需要 $18 \times 7 \times 10^9 \approx 126$ GB，再加上激活值——这就是为什么训练大模型需要多 GPU 并行。
+\end{remark}
+
+\begin{templatebox}[内存估算速查]
+\textbf{推理（BF16）}：$\approx 2P$ 字节（权重） $+ \text{KV cache}$\\
+\textbf{训练（混合精度 + Adam）}：$\approx 18P$ 字节（权重+优化器+梯度） $+ \text{activations}$\\[0.5em]
+\textbf{快速估算}：7B 模型推理约需 14 GB（BF16）；训练约需 126 GB + 激活值。
+\end{templatebox}
+
+
+% ============================================================
+\section{RMSNorm / \cn{均方根归一化}}
+\label{ch4:sec:rmsnorm}
+% ============================================================
+
+\begin{definition}{RMSNorm / 均方根归一化}{ch4:def:rmsnorm}
+\vocabterm{RMSNorm}{均方根归一化} 对输入向量 $\mathbf{x} \in \R^D$ 先除以其均方根，再乘以可学习的缩放参数 $\gamma \in \R^D$：
+\begin{equation}
+\label{eq:ch4:rmsnorm-def}
+\operatorname{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\operatorname{RMS}(\mathbf{x}) + \epsilon} \odot \gamma, \quad
+\operatorname{RMS}(\mathbf{x}) = \sqrt{\frac{1}{D} \sum_{i=1}^{D} x_i^2}
+\end{equation}
+其中 $\epsilon$ 是一个小常数（如 $10^{-6}$），防止除零。
+\end{definition}
+
+\textbf{与 LayerNorm 的对比}：
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+& \tblhdr{LayerNorm} & \tblhdr{RMSNorm} \\
+\midrule
+减均值 & \checkmark & $\times$ \\
+除以标准差 & \checkmark（$\sigma$） & \checkmark（RMS） \\
+缩放参数 $\gamma$ & \checkmark & \checkmark \\
+偏移参数 $\beta$ & \checkmark & $\times$ \\
+每元素参数 & $2D$ & $D$ \\
+Reduce 操作 & 2 次（均值 + 方差） & 1 次（平方和） \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keypoint}
+RMSNorm 的性能优势\textbf{不在于节省 FLOPs}——归一化的计算量相对线性层微不足道。真正的优势在于\textbf{减少数据搬运}：少一次 reduce 操作意味着少一次全维度的 GPU 内存读写，在 memory-bound 的场景中（如推理），这个差异会显现。
+\end{keypoint}
+
+
+% ============================================================
+\section{SwiGLU FFN / \cn{SwiGLU 前馈网络}}
+\label{ch4:sec:swiglu}
+% ============================================================
+
+% ── SwiGLU 结构图 ──
+\begin{center}
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={draw, rounded corners=3pt, minimum width=2.2cm, minimum height=0.7cm, align=center, thick},
+  arrow/.style={-{Stealth[length=4pt]}, thick},
+  node distance=0.5cm
+]
+  % Input
+  \node[font=\small] (input) {$\bar{\mathbf{X}} \in \R^{B \times S \times D}$};
+
+  % Two parallel branches
+  \node[block, fill=lightblue, above left=0.8cm and 1cm of input] (gate) {$\mathbf{W}_{\text{gate}}$\\Gate 投影};
+  \node[block, fill=lightgreen, above right=0.8cm and 1cm of input] (up) {$\mathbf{W}_{\text{up}}$\\Up 投影};
+
+  % Swish
+  \node[block, fill=bgaccent, above=of gate] (swish) {Swish\\$\sigma(\mathbf{G}) \odot \mathbf{G}$};
+
+  % Element-wise multiply
+  \node[block, fill=lightyellow, above right=0.6cm and -0.3cm of swish] (mul) {$\odot$\\Element-wise};
+
+  % Down projection
+  \node[block, fill=lightpurple, above=of mul] (down) {$\mathbf{W}_{\text{down}}$\\Down 投影};
+
+  % Output
+  \node[above=0.3cm of down, font=\small] (output) {$\mathbf{F}_{\text{out}} \in \R^{B \times S \times D}$};
+
+  % Arrows
+  \draw[arrow] (input) -- (gate);
+  \draw[arrow] (input) -- (up);
+  \draw[arrow] (gate) -- (swish);
+  \draw[arrow] (swish) -- (mul);
+  \draw[arrow] (up) |- (mul);
+  \draw[arrow] (mul) -- (down);
+  \draw[arrow] (down) -- (output);
+
+  % Dimension labels
+  \node[right=0.3cm of gate, font=\scriptsize, color=textmuted] {$D \to F$};
+  \node[left=0.3cm of up, font=\scriptsize, color=textmuted] {$D \to F$};
+  \node[right=0.3cm of down, font=\scriptsize, color=textmuted] {$F \to D$};
+\end{tikzpicture}
+\end{center}
+
+\begin{definition}{SwiGLU / SwiGLU 激活}{ch4:def:swiglu}
+\vocabterm{SwiGLU}{SwiGLU 激活} 是一种门控线性单元（Gated Linear Unit），使用 Swish 激活函数作为门控信号：
+\begin{align}
+\operatorname{Swish}(\mathbf{G}) &= \mathbf{G} \odot \sigma(\mathbf{G}) \label{eq:ch4:swish} \\
+\operatorname{SwiGLU}(\mathbf{x}) &= \operatorname{Swish}(\mathbf{x}\mathbf{W}_{\text{gate}}) \odot (\mathbf{x}\mathbf{W}_{\text{up}}) \label{eq:ch4:swiglu-def}
+\end{align}
+其中 $\sigma$ 是 sigmoid 函数 $\sigma(x) = 1/(1+e^{-x})$。
+\end{definition}
+
+\textbf{SwiGLU vs 标准 FFN 对比}：
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+& \tblhdr{标准 FFN (ReLU)} & \tblhdr{SwiGLU FFN} \\
+\midrule
+公式 & $\operatorname{ReLU}(\mathbf{x}W_1) W_2$ & $[\operatorname{Swish}(\mathbf{x}W_{\text{gate}}) \odot \mathbf{x}W_{\text{up}}] W_{\text{down}}$ \\
+权重矩阵数 & 2 & 3 \\
+典型 $F/D$ & 4 & $8/3$（保持总参数量一致） \\
+总参数量 & $2DF$ & $3DF$ \\
+等参数时 & $F = 4D \to 8D^2$ & $F = \tfrac{8}{3}D \to 8D^2$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{remark}
+SwiGLU 用 3 个矩阵代替 2 个矩阵，为了保持总参数量不变，将 $F$ 从 $4D$ 降为 $\tfrac{8}{3}D$。实验表明 SwiGLU 在相同参数量下性能优于标准 ReLU FFN。
+\end{remark}
+
+
+% ============================================================
+\section{RoPE / \cn{旋转位置编码}}
+\label{ch4:sec:rope}
+% ============================================================
+
+\vocabterm{Rotary Position Embedding}{旋转位置编码}（RoPE）通过对 Q 和 K 向量施加位置相关的旋转来编码位置信息。它的核心优势在于：注意力分数自然地只依赖于两个 token 之间的\textbf{相对位置}。
+
+\subsection{Core Idea / \cn{核心思想}}
+
+对位置 $m$ 的 Query 向量 $\mathbf{q}_m$ 和位置 $n$ 的 Key 向量 $\mathbf{k}_n$，RoPE 使得它们的点积只依赖于 $\mathbf{q}$、$\mathbf{k}$ 的内容和相对位置 $m - n$：
+\begin{equation}
+\label{eq:ch4:rope-property}
+(\mathbf{R}_m \mathbf{q})^\top (\mathbf{R}_n \mathbf{k}) = \mathbf{q}^\top \mathbf{R}_m^\top \mathbf{R}_n \mathbf{k} = \mathbf{q}^\top \mathbf{R}_{n-m} \mathbf{k}
+\end{equation}
+最后一步利用了旋转矩阵的性质 $\mathbf{R}_m^\top \mathbf{R}_n = \mathbf{R}_{n-m}$。
+
+% ── RoPE 2D旋转示意图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, scale=1.2]
+  % Axes
+  \draw[-{Stealth}, thick, color=textmuted] (-0.3,0) -- (3.2,0) node[right] {$x_{2i}$};
+  \draw[-{Stealth}, thick, color=textmuted] (0,-0.3) -- (0,3.2) node[above] {$x_{2i+1}$};
+
+  % Original vector
+  \draw[-{Stealth}, very thick, color=defblue] (0,0) -- (2.5,1) node[right] {$\mathbf{q}$};
+
+  % Rotated vector
+  \draw[-{Stealth}, very thick, color=redprimary] (0,0) -- (1.37,2.37) node[above right] {$\mathbf{R}_m \mathbf{q}$};
+
+  % Angle arc
+  \draw[-{Stealth}, thick, color=exorange] (1.5,0.6) arc[start angle=21.8, end angle=60, radius=1.61];
+  \node[color=exorange] at (1.8,1.5) {$m\theta_i$};
+
+  % Grid hint
+  \draw[dashed, color=textmuted, thin] (2.5,0) -- (2.5,1);
+  \draw[dashed, color=textmuted, thin] (0,1) -- (2.5,1);
+  \draw[dashed, color=textmuted, thin] (1.37,0) -- (1.37,2.37);
+  \draw[dashed, color=textmuted, thin] (0,2.37) -- (1.37,2.37);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Rotation Matrix / \cn{旋转矩阵详解}}
+
+\begin{definition}{RoPE 旋转矩阵 / RoPE Rotation Matrix}{ch4:def:rope-matrix}
+对头维度 $H$（假设 $H$ 为偶数），旋转矩阵 $\mathbf{R}_m \in \R^{H \times H}$ 是分块对角矩阵，由 $H/2$ 个 $2 \times 2$ 旋转块组成：
+
+\begin{equation}
+\label{eq:ch4:rope-full}
+\mathbf{R}_m = \begin{bmatrix}
+\cos(m\theta_0) & -\sin(m\theta_0) & & \\
+\sin(m\theta_0) & \cos(m\theta_0) & & \\
+& & \ddots & \\
+& & \cos(m\theta_{H/2-1}) & -\sin(m\theta_{H/2-1}) \\
+& & \sin(m\theta_{H/2-1}) & \cos(m\theta_{H/2-1})
+\end{bmatrix}
+\end{equation}
+
+其中频率参数为：
+\begin{equation}
+\label{eq:ch4:theta-i}
+\theta_i = \Theta^{-2i/H}, \quad i = 0, 1, \dots, H/2 - 1
+\end{equation}
+$\Theta$ 是基础频率超参数（通常 $\Theta = 10000$）。
+\end{definition}
+
+
+\subsection{Frequency Spectrum / \cn{频率基底}}
+
+% ── RoPE频率基底示意图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small]
+\begin{axis}[
+    width=11cm, height=5.5cm,
+    xlabel={维度索引 $i$},
+    ylabel={频率 $\theta_i$},
+    xmin=-0.5, xmax=31.5,
+    ymin=0,
+    axis background/.style={fill=bgcard},
+    grid=major,
+    grid style={color=borderwarm, thin},
+    title={RoPE 频率随维度索引的衰减（$\Theta = 10000$, $H = 64$）},
+    title style={font=\small\bfseries, color=defblue},
+    samples=32,
+    domain=0:31,
+]
+\addplot[only marks, mark=*, mark size=2pt, color=redprimary] coordinates {
+    (0, 1.0) (1, 0.7499) (2, 0.5623) (3, 0.4217)
+    (4, 0.3162) (5, 0.2371) (6, 0.1778) (7, 0.1334)
+    (8, 0.1) (9, 0.0750) (10, 0.0562) (11, 0.0422)
+    (12, 0.0316) (13, 0.0237) (14, 0.0178) (15, 0.0133)
+    (16, 0.01) (17, 0.0075) (18, 0.0056) (19, 0.0042)
+    (20, 0.00316) (21, 0.00237) (22, 0.00178) (23, 0.00133)
+    (24, 0.001) (25, 0.00075) (26, 0.00056) (27, 0.00042)
+    (28, 0.000316) (29, 0.000237) (30, 0.000178) (31, 0.000133)
+};
+\addplot[smooth, thick, color=redprimary, dashed, domain=0:31] {10000^(-2*x/64)};
+\end{axis}
+\end{tikzpicture}
+\end{center}
+
+\begin{remark}
+频率 $\theta_i = \Theta^{-2i/H}$ 随维度索引 $i$ 指数衰减：
+\begin{itemize}
+    \item \textbf{低维度}（$i$ 小）：频率高（$\theta_i \approx 1$），旋转快——编码\textbf{局部、精细}的位置差异
+    \item \textbf{高维度}（$i$ 大）：频率低（$\theta_i \ll 1$），旋转慢——编码\textbf{全局、粗略}的位置信息
+\end{itemize}
+这种多尺度的频率设计类似于傅里叶变换中的频率分解，使模型同时捕捉局部和全局的位置关系。
+\end{remark}
+
+
+\subsection{Why RoPE Works / \cn{为什么 RoPE 有效}}
+
+RoPE 的关键性质：
+
+\begin{enumerate}
+    \item \textbf{相对位置编码}：如式~\eqref{eq:ch4:rope-property} 所示，注意力分数只依赖相对位置 $m - n$，这对于语言建模更为自然。
+
+    \item \textbf{长程衰减}：当两个 token 距离很远时，高频维度的旋转角差异很大，导致点积中的正弦/余弦项快速振荡并趋于抵消——这提供了一种\textbf{隐式的距离衰减}。
+
+    \item \textbf{无额外参数}：RoPE 完全由确定性的三角函数定义，不引入任何可学习参数。
+
+    \item \textbf{外推能力}：通过调整 $\Theta$（如 NTK-aware scaling），可以扩展到训练时未见过的更长序列。
+\end{enumerate}
+
+
+\subsection{RoPE Derivation / \cn{RoPE 推导}}
+
+为什么旋转矩阵能编码相对位置？我们从需求出发推导。
+
+\textbf{目标}：找到一个函数 $f(\mathbf{q}, m)$，使得内积 $\langle f(\mathbf{q}, m), f(\mathbf{k}, n) \rangle$ 只依赖于 $\mathbf{q}$, $\mathbf{k}$ 和 $m - n$。
+
+\textbf{推导}（以 2D 为例）：设 $\mathbf{q} = (q_0, q_1)^\top$。我们寻找形如 $f(\mathbf{q}, m) = \mathbf{M}(m) \mathbf{q}$ 的线性变换。
+
+要求 $\mathbf{q}^\top \mathbf{M}(m)^\top \mathbf{M}(n) \mathbf{k}$ 只依赖 $m - n$，即 $\mathbf{M}(m)^\top \mathbf{M}(n) = \mathbf{M}(n - m)$。
+
+旋转矩阵恰好满足这个性质：
+\begin{align}
+\mathbf{M}(\alpha)^\top \mathbf{M}(\beta) &=
+\begin{bmatrix} \cos\alpha & \sin\alpha \\ -\sin\alpha & \cos\alpha \end{bmatrix}
+\begin{bmatrix} \cos\beta & -\sin\beta \\ \sin\beta & \cos\beta \end{bmatrix} \notag \\
+&= \begin{bmatrix} \cos(\beta - \alpha) & -\sin(\beta - \alpha) \\ \sin(\beta - \alpha) & \cos(\beta - \alpha) \end{bmatrix} = \mathbf{M}(\beta - \alpha) \label{eq:ch4:rope-derivation}
+\end{align}
+
+因此设 $\mathbf{M}(m) = \mathbf{R}(m\theta)$（旋转角度 $m\theta$）即可。推广到高维：将 $H$ 维向量拆成 $H/2$ 个 2D 子空间，每个子空间用不同频率 $\theta_i$ 旋转。
+
+\begin{example}{RoPE 验证相对位置性质 / Verifying RoPE's Relative Position Property}{ch4:ex:rope-verify}
+取 $H = 2$，$\theta = \pi/6$，位置 $m = 3$，$n = 1$。
+
+令 $\mathbf{q} = (1, 0)^\top$，$\mathbf{k} = (1, 0)^\top$。
+
+旋转后：$\mathbf{R}_3 \mathbf{q} = (\cos(3\pi/6), \sin(3\pi/6))^\top = (0, 1)^\top$
+
+$\mathbf{R}_1 \mathbf{k} = (\cos(\pi/6), \sin(\pi/6))^\top = (\sqrt{3}/2, 1/2)^\top$
+
+内积：$0 \times \sqrt{3}/2 + 1 \times 1/2 = 1/2$。
+
+直接用 $\mathbf{R}_{m-n} = \mathbf{R}_2$：$\mathbf{q}^\top \mathbf{R}_2 \mathbf{k} = (1, 0) \cdot (\cos(2\pi/6), \sin(2\pi/6))^\top = \cos(\pi/3) = 1/2$ \checkmark
+\end{example}
+
+% ── RoPE 推导图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, scale=1.0]
+  % Title
+  \node[font=\bfseries, color=defblue] at (0, 4.2) {位置 $m$ 的 Q};
+  \node[font=\bfseries, color=redprimary] at (5, 4.2) {位置 $n$ 的 K};
+  \node[font=\bfseries, color=thmgreen] at (10, 4.2) {相对位置 $m - n$};
+
+  % Q at position m
+  \begin{scope}[xshift=0cm]
+    \draw[-{Stealth}, color=textmuted] (-0.3,0) -- (2.5,0);
+    \draw[-{Stealth}, color=textmuted] (0,-0.3) -- (0,2.5);
+    \draw[-{Stealth}, very thick, color=defblue!40] (0,0) -- (1.8,0.5);
+    \node[font=\scriptsize, color=defblue!40] at (2.1,0.3) {$\mathbf{q}$};
+    \draw[-{Stealth}, very thick, color=defblue] (0,0) -- (0.7,1.8);
+    \node[font=\scriptsize, color=defblue] at (0.4,2.0) {$R_m\mathbf{q}$};
+    \draw[->, color=exorange] (1.2,0.33) arc[start angle=15, end angle=69, radius=1.2];
+    \node[font=\scriptsize, color=exorange] at (1.5,1.2) {$m\theta$};
+  \end{scope}
+
+  % K at position n
+  \begin{scope}[xshift=5cm]
+    \draw[-{Stealth}, color=textmuted] (-0.3,0) -- (2.5,0);
+    \draw[-{Stealth}, color=textmuted] (0,-0.3) -- (0,2.5);
+    \draw[-{Stealth}, very thick, color=redprimary!40] (0,0) -- (2.0,0.3);
+    \node[font=\scriptsize, color=redprimary!40] at (2.3,0.1) {$\mathbf{k}$};
+    \draw[-{Stealth}, very thick, color=redprimary] (0,0) -- (1.5,1.3);
+    \node[font=\scriptsize, color=redprimary] at (1.2,1.5) {$R_n\mathbf{k}$};
+    \draw[->, color=exorange] (1.4,0.21) arc[start angle=8.5, end angle=41, radius=1.4];
+    \node[font=\scriptsize, color=exorange] at (1.8,0.8) {$n\theta$};
+  \end{scope}
+
+  % Relative position
+  \begin{scope}[xshift=10cm]
+    \draw[-{Stealth}, color=textmuted] (-0.3,0) -- (2.5,0);
+    \draw[-{Stealth}, color=textmuted] (0,-0.3) -- (0,2.5);
+    \draw[-{Stealth}, very thick, color=thmgreen!40] (0,0) -- (2.0,0.3);
+    \node[font=\scriptsize, color=thmgreen!40] at (2.3,0.1) {$\mathbf{k}$};
+    \draw[-{Stealth}, very thick, color=thmgreen] (0,0) -- (0.1,2.0);
+    \node[font=\scriptsize, color=thmgreen] at (-0.3,2.0) {$R_{n-m}\mathbf{k}$};
+    \draw[->, color=exorange] (1.4,0.21) arc[start angle=8.5, end angle=87, radius=1.4];
+    \node[font=\scriptsize, color=exorange] at (1.5,1.3) {$(n{-}m)\theta$};
+  \end{scope}
+
+  % Equation below
+  \node[font=\small, color=textmain] at (5, -0.8) {$\langle R_m\mathbf{q},\; R_n\mathbf{k}\rangle = \langle \mathbf{q},\; R_{n-m}\mathbf{k}\rangle$ \quad --- 只依赖相对位置 $n - m$};
+\end{tikzpicture}
+\end{center}
+
+% ============================================================
+\section{Attention Variants / \cn{注意力变体}}
+\label{ch4:sec:attn-variants}
+% ============================================================
+
+标准的全注意力（full attention）对每个 token 关注序列中所有先前的 token，计算复杂度为 $O(n^2)$（$n$ 为序列长度）。当序列非常长时，这既慢又耗内存。本节介绍三种主要的注意力变体。
+
+\subsection{Standard Attention / \cn{标准注意力}}
+
+每个 token $i$ 关注所有 $j \leq i$ 的 token。注意力矩阵是一个下三角矩阵。计算和内存复杂度均为 $O(n^2)$。
+
+\subsection{Sliding Window Attention / \cn{滑动窗口注意力}}
+
+\begin{definition}{Sliding Window Attention / 滑动窗口注意力}{ch4:def:sliding-window}
+每个 token $i$ 只关注最近的 $W$ 个 token：
+\begin{equation}
+\label{eq:ch4:sliding-window}
+\text{attend}(i) = \{i - W, \dots, i\}, \quad W \ll n
+\end{equation}
+计算复杂度从 $O(n^2)$ 降为 $O(nW)$。同时，一旦 token 超出窗口范围，其 KV 缓存即可丢弃，使 KV 缓存大小与序列长度无关。
+\end{definition}
+
+\begin{remark}
+Mistral 7B 使用了滑动窗口注意力。但纯粹的滑动窗口会丢失全局信息——对于需要远距离依赖的任务（如回忆文档开头的指令）会有问题。
+\end{remark}
+
+\subsection{Sparse Attention / \cn{稀疏注意力}}
+
+稀疏注意力通过只选择性地关注某些位置来减少计算量。具体的稀疏模式可以是固定的（如条纹模式）或学习到的。
+
+\subsection{Interleaved (Hybrid) Attention / \cn{混合注意力}}
+
+现代做法是\textbf{交替使用}局部注意力和全局注意力。例如 Cohere Command A 的方案：每 4 层中 3 层使用滑动窗口注意力 + 1 层使用全注意力。
+
+\begin{itemize}
+    \item \textbf{滑动窗口层}：捕捉局部语法结构（配合 RoPE）
+    \item \textbf{全注意力层}：捕捉全局依赖（有些实现不加 RoPE，即 NoPE，让注意力自己学习长距离信号）
+\end{itemize}
+
+LLaMA 4 和 Gemma 也采用了类似的混合方案。
+
+% ── 注意力变体对比图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, scale=0.75]
+  % Full Attention
+  \begin{scope}[xshift=0cm]
+    \node[font=\bfseries, color=defblue] at (2.5, 6.3) {Full Attention};
+    \node[font=\scriptsize, color=textmuted] at (2.5, 5.8) {$O(n^2)$};
+    \foreach \i in {0,...,4} {
+      \foreach \j in {0,...,4} {
+        \ifnum\j>\i
+          \fill[borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+        \else
+          \fill[defblue!40] (\j, 4-\i) rectangle (\j+1, 5-\i);
+        \fi
+        \draw[thin, color=borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+      }
+    }
+  \end{scope}
+
+  % Sliding Window
+  \begin{scope}[xshift=7cm]
+    \node[font=\bfseries, color=thmgreen] at (2.5, 6.3) {Sliding Window};
+    \node[font=\scriptsize, color=textmuted] at (2.5, 5.8) {$O(nW)$, $W=2$};
+    \foreach \i in {0,...,4} {
+      \foreach \j in {0,...,4} {
+        \pgfmathtruncatemacro{\diff}{\i - \j}
+        \ifnum\j>\i
+          \fill[borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+        \else
+          \ifnum\diff>1
+            \fill[borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+          \else
+            \fill[thmgreen!40] (\j, 4-\i) rectangle (\j+1, 5-\i);
+          \fi
+        \fi
+        \draw[thin, color=borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+      }
+    }
+  \end{scope}
+
+  % Hybrid
+  \begin{scope}[xshift=14cm]
+    \node[font=\bfseries, color=redprimary] at (2.5, 6.3) {Hybrid};
+    \node[font=\scriptsize, color=textmuted] at (2.5, 5.8) {3 local + 1 global};
+    \foreach \i in {0,...,4} {
+      \foreach \j in {0,...,4} {
+        \pgfmathtruncatemacro{\diff}{\i - \j}
+        \pgfmathtruncatemacro{\layermod}{mod(\i, 4)}
+        \ifnum\j>\i
+          \fill[borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+        \else
+          \ifnum\layermod=3
+            \fill[redprimary!30] (\j, 4-\i) rectangle (\j+1, 5-\i);
+          \else
+            \ifnum\diff>1
+              \fill[borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+            \else
+              \fill[exorange!30] (\j, 4-\i) rectangle (\j+1, 5-\i);
+            \fi
+          \fi
+        \fi
+        \draw[thin, color=borderwarm] (\j, 4-\i) rectangle (\j+1, 5-\i);
+      }
+    }
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+
+
+% ============================================================
+\section{GQA vs MHA vs MQA / \cn{注意力头策略对比}}
+\label{ch4:sec:gqa-comparison}
+% ============================================================
+
+三种注意力头分配策略的核心区别在于 K/V 头数的多少，直接影响 KV 缓存大小和推理速度。
+
+% ── GQA vs MHA vs MQA 对比图 ──
+\begin{center}
+\begin{tikzpicture}[font=\small, node distance=0.1cm]
+  % MHA
+  \begin{scope}[xshift=0cm]
+    \node[font=\bfseries, color=defblue] at (1.6, 3.2) {MHA};
+    \node[font=\scriptsize, color=textmuted] at (1.6, 2.7) {$K = N$ 头};
+    % Q heads
+    \foreach \i in {0,...,3} {
+      \fill[defblue!30] (\i*0.8, 2) rectangle (\i*0.8+0.7, 2.4);
+      \draw[thick, color=defblue] (\i*0.8, 2) rectangle (\i*0.8+0.7, 2.4);
+      \node[font=\scriptsize] at (\i*0.8+0.35, 2.2) {Q};
+    }
+    % K heads
+    \foreach \i in {0,...,3} {
+      \fill[exorange!30] (\i*0.8, 1.3) rectangle (\i*0.8+0.7, 1.7);
+      \draw[thick, color=exorange] (\i*0.8, 1.3) rectangle (\i*0.8+0.7, 1.7);
+      \node[font=\scriptsize] at (\i*0.8+0.35, 1.5) {K};
+    }
+    % V heads
+    \foreach \i in {0,...,3} {
+      \fill[thmgreen!30] (\i*0.8, 0.6) rectangle (\i*0.8+0.7, 1.0);
+      \draw[thick, color=thmgreen] (\i*0.8, 0.6) rectangle (\i*0.8+0.7, 1.0);
+      \node[font=\scriptsize] at (\i*0.8+0.35, 0.8) {V};
+    }
+    % Arrows
+    \foreach \i in {0,...,3} {
+      \draw[-{Stealth[length=3pt]}, thick] (\i*0.8+0.35, 2.0) -- (\i*0.8+0.35, 1.7);
+    }
+  \end{scope}
+
+  % GQA
+  \begin{scope}[xshift=5cm]
+    \node[font=\bfseries, color=thmgreen] at (1.6, 3.2) {GQA-2};
+    \node[font=\scriptsize, color=textmuted] at (1.6, 2.7) {$K = N/G$ 头};
+    % Q heads
+    \foreach \i in {0,...,3} {
+      \fill[defblue!30] (\i*0.8, 2) rectangle (\i*0.8+0.7, 2.4);
+      \draw[thick, color=defblue] (\i*0.8, 2) rectangle (\i*0.8+0.7, 2.4);
+      \node[font=\scriptsize] at (\i*0.8+0.35, 2.2) {Q};
+    }
+    % K heads (2 shared)
+    \fill[exorange!30] (0, 1.3) rectangle (1.5, 1.7);
+    \draw[thick, color=exorange] (0, 1.3) rectangle (1.5, 1.7);
+    \node[font=\scriptsize] at (0.75, 1.5) {K};
+    \fill[exorange!30] (1.6, 1.3) rectangle (3.1, 1.7);
+    \draw[thick, color=exorange] (1.6, 1.3) rectangle (3.1, 1.7);
+    \node[font=\scriptsize] at (2.35, 1.5) {K};
+    % V heads (2 shared)
+    \fill[thmgreen!30] (0, 0.6) rectangle (1.5, 1.0);
+    \draw[thick, color=thmgreen] (0, 0.6) rectangle (1.5, 1.0);
+    \node[font=\scriptsize] at (0.75, 0.8) {V};
+    \fill[thmgreen!30] (1.6, 0.6) rectangle (3.1, 1.0);
+    \draw[thick, color=thmgreen] (1.6, 0.6) rectangle (3.1, 1.0);
+    \node[font=\scriptsize] at (2.35, 0.8) {V};
+    % Arrows
+    \draw[-{Stealth[length=3pt]}, thick] (0.35, 2.0) -- (0.75, 1.7);
+    \draw[-{Stealth[length=3pt]}, thick] (1.15, 2.0) -- (0.75, 1.7);
+    \draw[-{Stealth[length=3pt]}, thick] (1.95, 2.0) -- (2.35, 1.7);
+    \draw[-{Stealth[length=3pt]}, thick] (2.75, 2.0) -- (2.35, 1.7);
+  \end{scope}
+
+  % MQA
+  \begin{scope}[xshift=10cm]
+    \node[font=\bfseries, color=redprimary] at (1.6, 3.2) {MQA};
+    \node[font=\scriptsize, color=textmuted] at (1.6, 2.7) {$K = 1$ 头};
+    % Q heads
+    \foreach \i in {0,...,3} {
+      \fill[defblue!30] (\i*0.8, 2) rectangle (\i*0.8+0.7, 2.4);
+      \draw[thick, color=defblue] (\i*0.8, 2) rectangle (\i*0.8+0.7, 2.4);
+      \node[font=\scriptsize] at (\i*0.8+0.35, 2.2) {Q};
+    }
+    % Single K head
+    \fill[exorange!30] (0, 1.3) rectangle (3.1, 1.7);
+    \draw[thick, color=exorange] (0, 1.3) rectangle (3.1, 1.7);
+    \node[font=\scriptsize] at (1.55, 1.5) {K};
+    % Single V head
+    \fill[thmgreen!30] (0, 0.6) rectangle (3.1, 1.0);
+    \draw[thick, color=thmgreen] (0, 0.6) rectangle (3.1, 1.0);
+    \node[font=\scriptsize] at (1.55, 0.8) {V};
+    % Arrows
+    \foreach \i in {0,...,3} {
+      \draw[-{Stealth[length=3pt]}, thick] (\i*0.8+0.35, 2.0) -- (1.55, 1.7);
+    }
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& \tblhdr{KV 缓存大小} & \tblhdr{PPL 损失} & \tblhdr{代表模型} \\
+\midrule
+MHA & $2NnH$ & 0 & GPT-3, LLaMA 2 \\
+GQA ($G=8$) & $2KnH = 2nH \cdot N/G$ & $\sim 0$ & LLaMA 3, Mistral, Qwen \\
+MQA & $2nH$ & 小 & PaLM, Falcon \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keypoint}
+GQA 的核心 trade-off：\textbf{PPL 损失几乎可忽略（$< 0.3$），但推理吞吐提升 40\%+}。自 2024 年起，GQA 已成为事实标准——LLaMA-2/3、Mistral、Qwen 全部采用 GQA。
+\end{keypoint}
+
+\begin{exercise}{KV Cache 大小计算 / KV Cache Size Computation}{ch4:exer:kv-cache}
+考虑 LLaMA-3 70B 模型：$L = 80$ 层，$N = 64$ 个 Q 头，$K = 8$ 个 KV 头（GQA-8），$H = 128$，序列长度 $S = 8192$，BF16 精度（2 字节/参数）。
+
+\begin{enumerate}
+    \item 计算单序列的 KV 缓存大小（GB）。
+    \item 如果改用标准 MHA（$K = 64$），KV 缓存会增大多少？
+    \item 如果改用 MQA（$K = 1$），KV 缓存是多少？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item GQA-8：$\text{KV cache} = 2 \times S \times K \times H \times L \times 2\text{ bytes} = 2 \times 8192 \times 8 \times 128 \times 80 \times 2 = 2.68\text{ GB}$
+    \item MHA：$K = 64$，缓存为 $2.68 \times 64/8 = 21.47\text{ GB}$——增大 \textbf{8 倍}
+    \item MQA：$K = 1$，缓存为 $2.68 \times 1/8 = 0.34\text{ GB}$——减小 8 倍
+\end{enumerate}
+GQA-8 在 KV 缓存上比 MHA 节省 8 倍，同时几乎不损失模型质量。
+\end{solution}
+
+
+% ============================================================
+\section{Summary / \cn{本章总结}}
+\label{ch4:sec:summary}
+% ============================================================
+
+\begin{examtip}[本章要点回顾]
+\begin{enumerate}
+    \item \textbf{架构}：现代 Transformer LM = Token Embedding $\to$ $L \times$ (Pre-RMSNorm $\to$ GQA Attention + RoPE + Residual $\to$ Pre-RMSNorm $\to$ SwiGLU FFN + Residual) $\to$ Final RMSNorm $\to$ Unembedding
+
+    \item \textbf{参数量}：$P \approx 2VD + 12LD^2$，FFN 占约 60\%
+
+    \item \textbf{激活值}：每层 $14BSD + BNS^2$（Flash Attention 将 $S^2$ 降为 $S$）
+
+    \item \textbf{FLOPs}：前向 $\approx 2 \times \text{tokens} \times P$；训练一步 $\approx 6 \times \text{tokens} \times P$（6ND 公式）
+
+    \item \textbf{推理内存}：权重 + KV 缓存 + 峰值激活
+
+    \item \textbf{训练内存}：权重 $(6P)$ + 优化器 $(8P)$ + 梯度 $(4P)$ + 激活值
+
+    \item \textbf{RMSNorm}：只缩放不偏移，一次 reduce，实际收益在减少数据搬运
+
+    \item \textbf{SwiGLU}：Swish 门控 $\times$ Up 投影，3 个权重矩阵，$F = \tfrac{8}{3}D$
+
+    \item \textbf{RoPE}：旋转编码相对位置，多尺度频率，无额外参数
+
+    \item \textbf{GQA}：减少 KV 头数，KV 缓存减小 $G$ 倍，PPL 几乎无损
+
+    \item \textbf{注意力变体}：滑动窗口 $O(nW)$，混合方案（3 local + 1 global）是趋势
+\end{enumerate}
+\end{examtip}
+
+\begin{exercise}{综合练习 / Comprehensive Exercise}{ch4:exer:comprehensive}
+设计一个约 1.3B 参数的 Transformer LM，要求：
+\begin{enumerate}
+    \item 使用公式 $P \approx 2VD + 12LD^2$ 确定 $L$ 和 $D$（词表 $V = 32000$）
+    \item 选择合适的 $N$, $K$, $H$ 和 $F$
+    \item 估算 BF16 下的推理内存占用（含 $S = 4096$ 的 KV 缓存）
+    \item 估算混合精度训练的内存占用（不含激活值）
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{Step 1}：目标 $P = 1.3 \times 10^9$。
+
+尝试 $D = 2048$，$L = 24$：
+$2 \times 32000 \times 2048 + 12 \times 24 \times 2048^2 = 131\text{M} + 1208\text{M} = 1.34\text{B}$ \checkmark
+
+\textbf{Step 2}：
+\begin{itemize}
+    \item $H = 128$（标准头维度），$N = D/H = 16$ 个 Q 头
+    \item GQA-4：$K = 4$ 个 KV 头，$G = 4$
+    \item $F = \lfloor \tfrac{8}{3} \times 2048 \rfloor = 5461$（取最近的 64 的倍数 = 5504）
+\end{itemize}
+
+\textbf{Step 3}：推理内存（BF16）
+\begin{itemize}
+    \item 权重：$1.34\text{B} \times 2 = 2.68\text{ GB}$
+    \item KV cache：$2 \times 4096 \times 4 \times 128 \times 24 \times 2 = 201\text{ MB}$
+    \item 总计 $\approx 2.88\text{ GB}$
+\end{itemize}
+
+\textbf{Step 4}：训练内存
+\begin{itemize}
+    \item 权重（FP32 master + BF16 copy）：$6 \times 1.34\text{B} = 8.04\text{ GB}$
+    \item 优化器状态（FP32）：$8 \times 1.34\text{B} = 10.72\text{ GB}$
+    \item 梯度（FP32）：$4 \times 1.34\text{B} = 5.36\text{ GB}$
+    \item 固定开销总计 $\approx 24.1\text{ GB}$（不含激活值）
+\end{itemize}
+\end{solution}
+
+
+\begin{exercise}{FLOPs 计算 / FLOPs Computation}{ch4:exer:flops}
+一个 Transformer LM 有 $L = 12$ 层，$D = 768$，$V = 30000$，$F = 2048$（标准 ReLU FFN）。输入 batch $B = 8$，序列长度 $S = 512$。
+
+\begin{enumerate}
+    \item 计算单层 Attention 的 FLOPs
+    \item 计算单层 FFN 的 FLOPs
+    \item 估算完整前向传播的总 FLOPs
+    \item 使用 $6ND$ 近似公式估算一次训练迭代的 FLOPs，并与精确计算对比
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{1. Attention FLOPs}（每层）：
+$8BSD^2 + 4BS^2D = 8 \times 8 \times 512 \times 768^2 + 4 \times 8 \times 512^2 \times 768$
+
+$= 8 \times 8 \times 512 \times 589824 + 4 \times 8 \times 262144 \times 768$
+
+$= 19.33 \times 10^9 + 6.44 \times 10^9 = 25.77 \times 10^9 \approx 25.8\text{ GFLOPs}$
+
+\textbf{2. FFN FLOPs}（每层，标准 2 矩阵 FFN）：
+$4BSDF = 4 \times 8 \times 512 \times 768 \times 2048 = 25.77 \times 10^9 \approx 25.8\text{ GFLOPs}$
+
+\textbf{3. 完整前向传播}：
+$L \times (25.8 + 25.8) + 2BSDV = 12 \times 51.6 + 2 \times 8 \times 512 \times 768 \times 30000 \times 10^{-9}$
+
+$= 619.2 + 377.5 = 996.7\text{ GFLOPs} \approx 1.0\text{ TFLOPs}$
+
+\textbf{4. 6ND 近似}：
+
+参数量 $P \approx 2VD + L \times (4D^2 + 4DF) = 46\text{M} + 12 \times (2.36\text{M} + 6.29\text{M}) = 46\text{M} + 103.8\text{M} \approx 150\text{M}$
+
+Token 数 $= B \times S = 4096$
+
+训练 FLOPs $\approx 6 \times 4096 \times 150 \times 10^6 = 3.69\text{ TFLOPs}$
+
+精确训练 FLOPs $= 3 \times 1.0 = 3.0\text{ TFLOPs}$
+
+近似偏差约 23\%——在数量级正确，6ND 公式主要在 $S \ll D$ 时准确（此处 $S = 512 < D = 768$，但不远远小于 $D$，所以有一些误差）。
+\end{solution}

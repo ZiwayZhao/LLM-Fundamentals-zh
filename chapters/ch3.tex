@@ -1,0 +1,1022 @@
+% ============================================================
+% 第3章 分词与词嵌入 / Tokenization & Word Embeddings
+% Source: CS336 ch01-overview-tokenization + Notion embedding notes
+% ============================================================
+
+\chapter{Tokenization \& Word Embeddings / \cn{分词与词嵌入}}
+\label{ch3:main}
+
+% ── 本章要点 ──
+\begin{examtip}[本章知识要点]
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{节} & \textbf{内容} \\
+\midrule
+\S\ref{ch3:sec:why-tokenization} 为什么需要分词 & 语言模型的 I/O 边界，字符串与整数序列的映射 \\
+\S\ref{ch3:sec:granularity} 分词粒度 & 字符级、字节级、词级三种方案的优缺点比较 \\
+\S\ref{ch3:sec:bpe} BPE 算法 & 训练、编码、解码的完整流程，贪心合并的直觉 \\
+\S\ref{ch3:sec:sentencepiece} SentencePiece \& WordPiece & Unigram LM、WordPiece 与 BPE 的异同 \\
+\S\ref{ch3:sec:embedding} 词嵌入 & Embedding 矩阵、查表操作、位置编码的初步介绍 \\
+\S\ref{ch3:sec:vocab-tradeoff} 词汇表大小的权衡 & 压缩比、参数量、多语言覆盖之间的平衡 \\
+\bottomrule
+\end{tabularx}
+\end{examtip}
+
+% ── 词汇表 ──
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch3:vocab}
+\begin{center}
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\tblhdr{English} & \tblhdr{中文} & \tblhdr{说明} \\
+\midrule
+Tokenization & 分词 & 将字符串转换为整数序列的过程 \\
+Vocabulary & 词汇表（词表） & 所有可用 token 的集合 \\
+Byte Pair Encoding (BPE) & 字节对编码 & 基于频率合并的子词分词算法 \\
+Compression Ratio & 压缩比 & 每个 token 平均代表的字节数 \\
+Subword & 子词 & 介于字符和完整单词之间的文本单元 \\
+Pre-tokenization & 预分词 & 在 BPE 合并前按规则切分文本 \\
+SentencePiece & SentencePiece & Google 的语言无关分词工具 \\
+WordPiece & WordPiece & 基于似然的子词分词算法 \\
+Unigram LM & Unigram 语言模型 & 基于减法的子词分词算法 \\
+Embedding Matrix & 嵌入矩阵 & 将 token id 映射到向量的查找表 \\
+Word Embedding & 词嵌入 & 词的稠密向量表示 \\
+Out-of-Vocabulary (OOV) & 未登录词 & 不在词表中的词 \\
+Special Token & 特殊 token & 具有特殊含义的保留 token \\
+UTF-8 & UTF-8 编码 & 通用的变长 Unicode 编码 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{vocab}
+
+
+% ============================================================
+\section{Why Tokenization / \cn{为什么需要分词}}
+\label{ch3:sec:why-tokenization}
+% ============================================================
+
+语言模型处理的不是人类可读的字符串，而是\textbf{整数序列}。模型在整数序列上定义概率分布：
+\[
+  p(x_1, x_2, \dots, x_T), \quad x_t \in \{0, 1, \dots, V-1\}
+\]
+其中 $V$ 是词表大小。因此我们需要一个桥梁，把人类写的文本转换为模型能处理的数字。这个桥梁就是\vocabterm{tokenizer}{分词器}。
+
+\begin{definition}{Tokenizer / 分词器}{ch3:def:tokenizer}
+一个 \vocabterm{tokenizer}{分词器} 是一对可逆映射：
+\begin{align*}
+\text{encode}: \text{str} &\to \mathbb{Z}_{\ge 0}^*, \\
+\text{decode}: \mathbb{Z}_{\ge 0}^* &\to \text{str}.
+\end{align*}
+其中 $\mathbb{Z}_{\ge 0}^* = \{(a_1, \dots, a_n) \mid a_i \in \mathbb{Z}_{\ge 0},\; n \ge 0\}$ 表示非负整数的有限序列集合（Kleene star）。
+可逆性要求 $\text{decode}(\text{encode}(s)) = s$ 对所有合法字符串 $s$ 成立。所有可能的 token 构成\vocabterm{vocabulary}{词汇表}，词表大小记为 $V$。
+\end{definition}
+
+\begin{remark}
+翻译成直觉：分词器做的事情就是——给定一段文本，输出一串数字（token id）；反过来，给定一串数字，还原出原始文本。这两个方向必须\textbf{无损}——encode 再 decode 必须得到原文。
+\end{remark}
+
+\subsection{Compression Ratio / \cn{压缩比}}
+
+衡量一个分词器好坏的核心指标是\vocabterm{compression ratio}{压缩比}：
+
+\begin{definition}{Compression Ratio / 压缩比}{ch3:def:compression-ratio}
+对于字符串 $s$ 和它的 token 序列 $\bm{x} = \text{encode}(s)$，压缩比定义为：
+\[
+  \text{compression ratio}(s) = \frac{|s|_{\text{UTF-8 \text{字节数}}}}{|\bm{x}|_{\text{token \text{数}}}}
+\]
+压缩比越高，每个 token 代表的信息越多，序列越短。
+\end{definition}
+
+\begin{keypoint}
+压缩比之所以关键，是因为 Transformer 的注意力机制复杂度为 $O(T^2)$（$T$ 是 token 数）。如果压缩比为 4（一个 token 平均代表 4 个字节），那么相对于纯字节编码，有效上下文长度提升了 4 倍，或者说处理同样长度的文本所需的计算量只有 $1/16$。
+\end{keypoint}
+
+下面这张图展示了分词器在整个 LLM pipeline 中的位置：
+
+% ── TikZ 图1：分词器在 LLM 管线中的位置 ──
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=0.8cm,
+  box/.style={draw, rounded corners=4pt, minimum width=2.8cm, minimum height=1cm,
+              align=center, font=\small},
+  arr/.style={-{Stealth[length=6pt]}, thick, color=textbody}
+]
+  \node[box, fill=lightblue] (input) {\textbf{原始文本}\\``Hello world''};
+  \node[box, fill=lightpurple, right=of input] (tokenizer) {\textbf{Tokenizer}\\encode};
+  \node[box, fill=lightyellow, right=of tokenizer] (ids) {\textbf{Token IDs}\\$[15496, 995]$};
+  \node[box, fill=lightgreen, right=of ids] (embed) {\textbf{Embedding}\\查表};
+  \node[box, fill=lightblue, right=of embed] (vec) {\textbf{向量序列}\\$\bm{e}_1, \bm{e}_2$};
+
+  \draw[arr] (input) -- (tokenizer);
+  \draw[arr] (tokenizer) -- (ids);
+  \draw[arr] (ids) -- (embed);
+  \draw[arr] (embed) -- (vec);
+
+  % 下方注释
+  \node[below=0.3cm of tokenizer, font=\scriptsize\color{textmuted}] {$\text{str} \to \mathbb{Z}^*_{\ge 0}$};
+  \node[below=0.3cm of embed, font=\scriptsize\color{textmuted}] {$\text{id} \to \mathbb{R}^d$};
+\end{tikzpicture}
+\caption{从原始文本到向量：分词器是 LLM 的 I/O 边界}
+\label{ch3:fig:pipeline}
+\end{figure}
+
+
+% ============================================================
+\section{Tokenization Granularity / \cn{分词粒度}}
+\label{ch3:sec:granularity}
+% ============================================================
+
+在设计分词器时，一个根本性的问题是：\textbf{以什么为单位切分文本？}下面我们从三种``朴素''方案出发，逐步理解为什么需要更精巧的算法。
+
+\subsection{Character-level / \cn{字符级分词}}
+
+最直觉的做法：每个 Unicode 码点（code point）就是一个 token。
+
+\begin{lstlisting}
+class CharacterTokenizer:
+    def encode(self, string: str) -> list[int]:
+        return list(map(ord, string))  # 'a' -> 97
+    def decode(self, indices: list[int]) -> str:
+        return "".join(map(chr, indices))
+\end{lstlisting}
+
+\textbf{优点}：实现简单，直觉清晰。
+
+\textbf{致命缺陷}：
+\begin{itemize}
+  \item \textbf{词表巨大}：Unicode 目前定义了约 15 万个字符，且随标准更新持续增长。
+  \item \textbf{长尾浪费}：为罕见字符（如 emoji ``🌍''）分配独立 token 非常不经济。
+  \item \textbf{序列较长}：虽然比字节好，但每个字符一个 token，序列仍然偏长。
+\end{itemize}
+
+\subsection{Byte-level / \cn{字节级分词}}
+
+先把字符串用 UTF-8 编码成字节，每个字节（0--255）作为一个 token：
+
+\begin{lstlisting}
+class ByteTokenizer:
+    def encode(self, string: str) -> list[int]:
+        return list(map(int, string.encode("utf-8")))
+    def decode(self, indices: list[int]) -> str:
+        return bytes(indices).decode("utf-8")
+\end{lstlisting}
+
+\textbf{优点}：词表只有 256，极其精简，开箱即用，\textbf{任何字符串都能编码}。
+
+\textbf{致命缺陷}：\textbf{压缩比恒为 1}。每个字节一个 token，序列极长，直接训 Transformer 会被 $O(T^2)$ 的注意力复杂度压垮。
+
+\begin{warningbox}[UTF-8 编码带来的多语言不公平]
+UTF-8 是\textbf{变长编码}：ASCII 字符占 1 字节，中文汉字占 3 字节，emoji 占 4 字节。用字节分词时，中文文本天然比英文``贵'' 3 倍——同样的语义信息需要 3 倍的 token 数量和 $3^2 = 9$ 倍的注意力计算量。
+\end{warningbox}
+
+\subsection{Word-level / \cn{词级分词}}
+
+用正则表达式或空格把字符串切成``词''。例如 GPT-2 使用的正则：
+\begin{lstlisting}[language={}]
+'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+\end{lstlisting}
+
+它会把 \texttt{"I'll say hello!"} 切成 \texttt{["I", "'ll", " say", " hello", "!"]}。
+
+\textbf{优点}：每个 token 是有意义的语言单元，压缩比高。
+
+\textbf{致命缺陷}：
+\begin{itemize}
+  \item 词的数量近乎无限（尤其是专有名词、新造词、拼写错误）。
+  \item 训练中没见过的词只能用 \texttt{<UNK>} 代替——\vocabterm{out-of-vocabulary}{未登录词}问题。
+  \item 形态变化导致词表膨胀：``run / runs / running / ran'' 各占一个位置。
+\end{itemize}
+
+\subsection{Comparison / \cn{三种方案对比}}
+
+% ── TikZ 图2：三种方案对比 ──
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  scale=0.95,
+  bar/.style={draw, rounded corners=2pt, minimum height=0.7cm, anchor=west, font=\small\bfseries},
+]
+  % 坐标轴
+  \draw[-{Stealth}, thick] (0,0) -- (12,0) node[right, font=\small] {$\text{压缩比}$};
+  \draw[-{Stealth}, thick] (0,0) -- (0,5) node[above, font=\small] {$\text{词表大小}$};
+
+  % 字节
+  \node[bar, fill=lightblue, minimum width=1.2cm] at (0.5, 0.6) {Byte};
+  \node[font=\scriptsize, color=textmuted] at (1.1, 0.2) {$V{=}256$};
+  \node[font=\scriptsize, color=textmuted] at (1.1, 1.2) {$\text{ratio}{=}1$};
+
+  % 字符
+  \node[bar, fill=lightgreen, minimum width=2.5cm] at (3.0, 2.5) {Char};
+  \node[font=\scriptsize, color=textmuted] at (4.25, 2.1) {$V{\approx}150\text{K}$};
+  \node[font=\scriptsize, color=textmuted] at (4.25, 3.1) {$\text{ratio}{\approx}2$};
+
+  % 词
+  \node[bar, fill=lightyellow, minimum width=4cm] at (7.0, 4.0) {Word};
+  \node[font=\scriptsize, color=textmuted] at (9.0, 3.6) {$V \to \infty$};
+  \node[font=\scriptsize, color=textmuted] at (9.0, 4.6) {$\text{ratio \text{高}}$};
+
+  % BPE sweet spot
+  \draw[dashed, thick, color=redprimary] (4.5, 1.2) rectangle (7.5, 3.0);
+  \node[font=\small\bfseries, color=redprimary] at (6.0, 2.1) {BPE};
+  \node[font=\scriptsize, color=redprimary] at (6.0, 1.5) {$V{=}32\text{K}{\sim}128\text{K}$};
+
+\end{tikzpicture}
+\caption{三种分词方案在词表大小--压缩比空间中的位置。BPE 处于``甜点区''}
+\label{ch3:fig:granularity-comparison}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{方案} & \textbf{词表大小} & \textbf{压缩比} & \textbf{未登录词} \\
+\midrule
+字符级 & ${\sim}150$K & 中等 & 无（除非 Unicode 更新） \\
+字节级 & 256 & 1（差） & 无 \\
+词级 & 很大 & 高 & 需要 \texttt{<UNK>} \\
+\textbf{BPE}（子词） & 可控（32K--200K） & \textbf{高} & \textbf{无}（回退到字节） \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keypoint}
+三种朴素方案各有致命缺陷：字符碎、字节长、词无限。\vocabterm{Subword}{子词}方法（以 BPE 为代表）通过从字节出发、按频率合并的策略，同时获得了\textbf{可控词表}、\textbf{高压缩比}和\textbf{无 OOV} 三个优点。
+\end{keypoint}
+
+
+% ============================================================
+\section{BPE: Byte Pair Encoding / \cn{字节对编码}}
+\label{ch3:sec:bpe}
+% ============================================================
+
+\vocabterm{Byte Pair Encoding}{字节对编码}（BPE）是当今最流行的分词算法。其核心思想极为简单：从字节开始，\textbf{反复合并语料中最频繁的相邻 token 对}，直到词表达到目标大小。
+
+BPE 最初由 Philip Gage 于 1994 年提出用于数据压缩，Sennrich 等人于 2016 年将其引入神经机器翻译，GPT-2（2019）使其成为 LLM 的标准配置。
+
+\subsection{Training Algorithm / \cn{训练算法}}
+
+\begin{definition}{BPE Training / BPE 训练}{ch3:def:bpe-train}
+给定训练文本和目标合并次数 $k$，BPE 训练过程如下：
+\begin{enumerate}
+  \item \textbf{初始化}：将文本编码为 UTF-8 字节序列。初始词表为 $\{0, 1, \dots, 255\}$。
+  \item \textbf{迭代}（重复 $k$ 次）：
+  \begin{enumerate}
+    \item 统计所有相邻 token 对 $(a, b)$ 的出现频次。
+    \item 选出频次最高的对 $(a^*, b^*)$。
+    \item 分配新 token id $= 256 + i$（$i$ 为当前迭代编号）。
+    \item 在整个序列中，将所有 $(a^*, b^*)$ 替换为新 id。
+    \item 更新词表：$\text{vocab}[256+i] = \text{vocab}[a^*] \circ \text{vocab}[b^*]$。
+    \item 记录合并规则：$\text{merges}[(a^*, b^*)] = 256+i$。
+  \end{enumerate}
+\end{enumerate}
+最终词表大小为 $V = 256 + k$。
+\end{definition}
+
+下面是 BPE 训练的 Python 实现：
+
+\begin{lstlisting}
+def train_bpe(text: str, num_merges: int):
+    indices = list(map(int, text.encode("utf-8")))
+    merges = {}   # (a, b) -> new_id
+    vocab = {x: bytes([x]) for x in range(256)}
+
+    for i in range(num_merges):
+        # Step 1: count adjacent pairs
+        counts = defaultdict(int)
+        for a, b in zip(indices, indices[1:]):
+            counts[(a, b)] += 1
+
+        # Step 2: pick the most frequent pair
+        pair = max(counts, key=counts.get)
+
+        # Step 3: assign new id and update vocab
+        new_id = 256 + i
+        merges[pair] = new_id
+        vocab[new_id] = vocab[pair[0]] + vocab[pair[1]]
+
+        # Step 4: replace all occurrences in sequence
+        indices = merge(indices, pair, new_id)
+
+    return vocab, merges
+\end{lstlisting}
+
+其中辅助函数 \texttt{merge} 做一次线性扫描替换：
+
+\begin{lstlisting}
+def merge(indices, pair, new_id):
+    out, i = [], 0
+    while i < len(indices):
+        if i + 1 < len(indices) and \
+           (indices[i], indices[i+1]) == pair:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(indices[i])
+            i += 1
+    return out
+\end{lstlisting}
+
+% ── TikZ 图3：BPE 合并过程 ──
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  cell/.style={draw, minimum width=0.9cm, minimum height=0.7cm, font=\small\ttfamily,
+               rounded corners=2pt},
+  arr/.style={-{Stealth[length=5pt]}, thick, color=redprimary},
+  lbl/.style={font=\small\bfseries, color=defblue},
+  note/.style={font=\scriptsize, color=textmuted},
+]
+  % Round 0: initial bytes
+  \node[lbl] at (-1.8, 0) {Round 0:};
+  \foreach \c/\i in {t/0, h/1, e/2, {\ }/3, c/4, a/5, t/6, {\ }/7, i/8, n/9, {\ }/10, t/11, h/12, e/13} {
+    \node[cell, fill=lightblue] (r0-\i) at (\i*0.95, 0) {\c};
+  }
+
+  % Round 1: merge (t, h) -> [th]
+  \node[lbl] at (-1.8, -1.6) {Round 1:};
+  \node[note] at (7.5, -0.8) {$\text{merge}(t, h) \to \texttt{256}$};
+  \draw[arr] (6.5, -0.4) -- (6.5, -1.0);
+
+  \foreach \c/\i/\w in {th/0/1.6, e/1/0.9, {\ }/2/0.9, c/3/0.9, a/4/0.9, t/5/0.9, {\ }/6/0.9, i/7/0.9, n/8/0.9, {\ }/9/0.9, th/10/1.6, e/11/0.9} {
+    \pgfmathsetmacro{\xpos}{0}
+    \ifnum\i=0 \def\xpos{0.3}\fi
+    \ifnum\i=1 \def\xpos{1.85}\fi
+    \ifnum\i=2 \def\xpos{2.8}\fi
+    \ifnum\i=3 \def\xpos{3.75}\fi
+    \ifnum\i=4 \def\xpos{4.7}\fi
+    \ifnum\i=5 \def\xpos{5.65}\fi
+    \ifnum\i=6 \def\xpos{6.6}\fi
+    \ifnum\i=7 \def\xpos{7.55}\fi
+    \ifnum\i=8 \def\xpos{8.5}\fi
+    \ifnum\i=9 \def\xpos{9.45}\fi
+    \ifnum\i=10 \def\xpos{10.4}\fi
+    \ifnum\i=11 \def\xpos{11.95}\fi
+    \pgfmathtruncatemacro{\ismerge}{\i==0 || \i==10 ? 1 : 0}
+    \ifnum\ismerge=1
+      \node[cell, fill=lightyellow, minimum width=\w cm] at (\xpos, -1.6) {\c};
+    \else
+      \node[cell, fill=lightblue, minimum width=\w cm] at (\xpos, -1.6) {\c};
+    \fi
+  }
+
+  % Round 2: merge (th, e) -> [the]
+  \node[lbl] at (-1.8, -3.2) {Round 2:};
+  \node[note] at (7.5, -2.4) {$\text{merge}(\texttt{256}, e) \to \texttt{257}$};
+  \draw[arr] (6.5, -2.0) -- (6.5, -2.6);
+
+  \foreach \c/\i/\clr in {the/0/lightgreen, {\ }/1/lightblue, c/2/lightblue, a/3/lightblue, t/4/lightblue, {\ }/5/lightblue, i/6/lightblue, n/7/lightblue, {\ }/8/lightblue, the/9/lightgreen} {
+    \ifnum\i=0 \def\xpos{0.5}\fi
+    \ifnum\i=1 \def\xpos{2.1}\fi
+    \ifnum\i=2 \def\xpos{3.05}\fi
+    \ifnum\i=3 \def\xpos{4.0}\fi
+    \ifnum\i=4 \def\xpos{4.95}\fi
+    \ifnum\i=5 \def\xpos{5.9}\fi
+    \ifnum\i=6 \def\xpos{6.85}\fi
+    \ifnum\i=7 \def\xpos{7.8}\fi
+    \ifnum\i=8 \def\xpos{8.75}\fi
+    \ifnum\i=9 \def\xpos{9.9}\fi
+    \pgfmathtruncatemacro{\isthe}{\i==0 || \i==9 ? 1 : 0}
+    \ifnum\isthe=1
+      \node[cell, fill=\clr, minimum width=1.8cm] at (\xpos, -3.2) {\c};
+    \else
+      \node[cell, fill=\clr] at (\xpos, -3.2) {\c};
+    \fi
+  }
+
+  % Annotations
+  \node[note, text width=6cm] at (6.5, -4.2) {
+    14 tokens $\to$ 12 tokens $\to$ 10 tokens --- 每次合并减少序列长度
+  };
+\end{tikzpicture}
+\caption{BPE 合并过程示例：在 ``the cat in the'' 上执行两轮合并}
+\label{ch3:fig:bpe-merge}
+\end{figure}
+
+
+\begin{example}{BPE Training Walkthrough / BPE 训练过程演示}{ch3:ex:bpe-walkthrough}
+在字符串 \texttt{"the cat in the hat"} 上跑 BPE：
+\begin{enumerate}
+  \item \textbf{初始化}：转为字节序列，长度 18（含空格）。
+  \item \textbf{第 1 轮}：最频繁的对是 $(t, h)$，出现 2 次（两个 ``the'' 中各一次）。合并为 token 256。序列缩短 2 个位置。
+  \item \textbf{第 2 轮}：最频繁的对是 $(256, e)$（即 ``th'' + ``e''），出现 2 次。合并为 token 257（代表 ``the''）。
+  \item \textbf{第 3 轮}：可能是 $(a, t)$，出现 2 次（``cat'' 和 ``hat'' 中各一次）。合并为 token 258。
+\end{enumerate}
+
+经过 3 轮合并，常见的 ``the'' 已成为单个 token，词表从 256 增长到 259。
+\end{example}
+
+\subsection{Encoding Algorithm / \cn{编码算法}}
+
+训练完成后，BPE 编码新文本的方式是：先转为字节，然后\textbf{按训练时的合并顺序}依次应用所有合并规则：
+
+\begin{lstlisting}
+class BPETokenizer:
+    def __init__(self, vocab, merges):
+        self.vocab = vocab
+        self.merges = merges  # ordered dict
+
+    def encode(self, string: str) -> list[int]:
+        indices = list(map(int, string.encode("utf-8")))
+        for pair, new_id in self.merges.items():
+            indices = merge(indices, pair, new_id)
+        return indices
+
+    def decode(self, indices: list[int]) -> str:
+        parts = [self.vocab[i] for i in indices]
+        return b"".join(parts).decode("utf-8")
+\end{lstlisting}
+
+\begin{warningbox}[BPE 编码的顺序依赖性]
+合并规则的应用顺序\textbf{必须}与训练时一致。如果先应用后面的合并规则，可能会漏掉早期应该合并的对，导致编码结果不一致。这就是为什么 \texttt{merges} 需要用有序字典。
+\end{warningbox}
+
+\subsection{Why BPE Works / \cn{为什么 BPE 有效}}
+
+BPE 的核心原理是\textbf{贪心压缩}：每一步都选择能最大程度缩短序列的合并操作（最频繁的对 = 最多的替换次数 = 最大的压缩收益）。
+
+\begin{keypoint}
+BPE 的优雅之处在于：
+\begin{itemize}
+  \item \textbf{最坏情况退化到字节}：任何 UTF-8 字符串都能编码，\textbf{不存在未登录词}。
+  \item \textbf{词表大小可控}：$V = 256 + k$，$k$ 是工程师设定的合并次数。
+  \item \textbf{自适应粒度}：高频模式（如 ``the''、``ing''）成为完整 token，低频模式被拆成更小的子词。
+\end{itemize}
+\end{keypoint}
+
+\subsection{Pre-tokenization / \cn{预分词}}
+\label{ch3:subsec:pretokenization}
+
+在实际应用中，BPE 通常不是直接在整个文本上做合并，而是先用正则表达式将文本按\vocabterm{pre-tokenization}{预分词}规则切成片段，再在每个片段内部独立运行 BPE。
+
+这样做的目的是防止跨词边界的合并——例如，我们不希望 ``dog eat'' 中的 ``g e'' 被合并成一个 token，因为这种跨词模式没有语义意义。
+
+\begin{example}{Pre-tokenization Example / 预分词示例}{ch3:ex:pretokenization}
+GPT-2 的预分词正则将 \texttt{"I'll say hello!"} 切成：
+\begin{center}
+  \texttt{["I", "'ll", " say", " hello", "!"]}
+\end{center}
+注意前导空格被吸入后面的词中——\texttt{" hello"} 和 \texttt{"hello"} 是不同的 token。BPE 合并只在每个片段内部进行。
+\end{example}
+
+\subsection{Special Tokens / \cn{特殊 Token}}
+
+现代分词器通常会预留一些\vocabterm{special token}{特殊 token}，它们有特殊含义且不参与 BPE 合并：
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Token} & \textbf{用途} \\
+\midrule
+\texttt{<|endoftext|>} & 文档边界标记 \\
+\texttt{<|im\_start|>} / \texttt{<|im\_end|>} & 对话角色标记 \\
+\texttt{<pad>} & 序列填充 \\
+\texttt{<|tool\_call|>} & 工具调用标记 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Efficient BPE / \cn{高效 BPE 实现}}
+
+上面的朴素实现每轮合并都要扫描整个序列，时间复杂度为 $O(k \cdot n)$（$k$ 轮合并，序列长 $n$）。实际的高效实现使用\textbf{优先队列}（priority queue）维护候选对，只更新受影响的区域。
+
+
+% ============================================================
+\section{SentencePiece \& WordPiece}
+\label{ch3:sec:sentencepiece}
+% ============================================================
+
+虽然 BPE 是最流行的分词算法，但还有两个重要的替代方案值得了解。
+
+\subsection{SentencePiece / \cn{SentencePiece 分词}}
+
+\vocabterm{SentencePiece}{SentencePiece} 是 Google 于 2018 年发布的分词工具，它有两个重要特点：
+
+\begin{enumerate}
+  \item \textbf{语言无关}：直接在原始文本上操作，不依赖预分词（即不需要先按空格/标点切分）。这对中文、日文等不以空格分词的语言尤为重要。
+  \item \textbf{支持多种算法}：除了 BPE，还支持 Unigram Language Model。
+\end{enumerate}
+
+\subsubsection{Unigram Language Model / \cn{Unigram 语言模型分词}}
+
+\vocabterm{Unigram LM}{Unigram 语言模型分词}（Kudo, 2018）采用与 BPE 完全相反的策略：
+
+\begin{definition}{Unigram LM Tokenizer / Unigram LM 分词器}{ch3:def:unigram}
+Unigram 分词的训练过程：
+\begin{enumerate}
+  \item \textbf{初始化}：从一个\textbf{很大的}候选词表开始（例如所有频繁出现的子串）。
+  \item \textbf{迭代削减}：
+  \begin{enumerate}
+    \item 对每个候选 token 计算：如果移除它，整体似然损失多少？
+    \item 移除损失最小的 token（保留贡献最大的）。
+  \end{enumerate}
+  \item 重复直到词表缩减到目标大小。
+\end{enumerate}
+编码时，对给定字符串找到使\textbf{似然最大}的分词方式（使用 Viterbi 算法）。
+\end{definition}
+
+\begin{remark}
+BPE 是\textbf{自底向上}的（从字节开始合并），Unigram LM 是\textbf{自顶向下}的（从大词表开始删减）。两者殊途同归，最终都产生子词级别的词表。
+\end{remark}
+
+% ── TikZ 图4：BPE vs Unigram 策略对比 ──
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=0.5cm,
+  box/.style={draw, rounded corners=3pt, minimum width=3cm, minimum height=0.8cm,
+              align=center, font=\small},
+  arr/.style={-{Stealth[length=5pt]}, thick}
+]
+  % BPE: bottom-up
+  \node[font=\normalsize\bfseries, color=defblue] at (-3, 3.5) {BPE (Bottom-Up)};
+  \node[box, fill=lightblue] (b1) at (-3, 2.5) {256 bytes};
+  \node[box, fill=lightblue!70] (b2) at (-3, 1.5) {$+ \text{merge}_1$};
+  \node[box, fill=lightblue!50] (b3) at (-3, 0.5) {$+ \text{merge}_2$};
+  \node[font=\large] at (-3, -0.2) {$\vdots$};
+  \node[box, fill=lightyellow] (b4) at (-3, -1.0) {$V = 256 + k$};
+  \draw[arr] (b1) -- (b2);
+  \draw[arr] (b2) -- (b3);
+  \draw[arr, dashed] (b3) -- (b4);
+
+  % Unigram: top-down
+  \node[font=\normalsize\bfseries, color=thmgreen] at (3, 3.5) {Unigram (Top-Down)};
+  \node[box, fill=lightgreen] (u1) at (3, 2.5) {Large seed vocab};
+  \node[box, fill=lightgreen!70] (u2) at (3, 1.5) {$- \text{prune}_1$};
+  \node[box, fill=lightgreen!50] (u3) at (3, 0.5) {$- \text{prune}_2$};
+  \node[font=\large] at (3, -0.2) {$\vdots$};
+  \node[box, fill=lightyellow] (u4) at (3, -1.0) {$V = \text{target}$};
+  \draw[arr] (u1) -- (u2);
+  \draw[arr] (u2) -- (u3);
+  \draw[arr, dashed] (u3) -- (u4);
+
+  % Labels
+  \node[font=\scriptsize, color=textmuted] at (-3, -1.8) {\text{加法：逐步合并}};
+  \node[font=\scriptsize, color=textmuted] at (3, -1.8) {\text{减法：逐步削减}};
+\end{tikzpicture}
+\caption{BPE（自底向上合并）与 Unigram LM（自顶向下削减）的策略对比}
+\label{ch3:fig:bpe-vs-unigram}
+\end{figure}
+
+
+\subsection{WordPiece}
+
+\vocabterm{WordPiece}{WordPiece} 由 Google 用于 BERT（2018），它与 BPE 非常相似，但合并标准不同：
+
+\begin{definition}{WordPiece vs BPE / WordPiece 与 BPE 的区别}{ch3:def:wordpiece}
+\begin{itemize}
+  \item \textbf{BPE}：每次合并\textbf{出现频次最高}的 pair。
+  \item \textbf{WordPiece}：每次合并使\textbf{训练数据似然增长最大}的 pair。
+\end{itemize}
+具体地，WordPiece 选择使以下值最大的 pair $(a, b)$：
+\[
+  \text{score}(a, b) = \frac{\text{freq}(ab)}{\text{freq}(a) \cdot \text{freq}(b)}
+\]
+直觉：如果 $a$ 和 $b$ 各自很常见但 $ab$ 也很常见，那么合并收益不大（频率高只是因为各自频率高）；如果 $ab$ 的频率\textbf{相对于}各自频率异常地高，说明它们``喜欢''在一起出现，合并收益大。
+\end{definition}
+
+\begin{remark}
+WordPiece 的另一个特点是使用 \texttt{\#\#} 前缀标记非词首的子词。例如 ``unaffected'' 可能被切成 \texttt{["un", "\#\#aff", "\#\#ect", "\#\#ed"]}。
+\end{remark}
+
+\subsection{Algorithm Comparison / \cn{算法对比}}
+
+\begin{center}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{算法} & \textbf{策略} & \textbf{合并标准} & \textbf{代表模型} \\
+\midrule
+BPE & 自底向上 & 最高频率 & GPT-2/3/4, LLaMA \\
+Unigram LM & 自顶向下 & 最大似然 & T5, mBART \\
+WordPiece & 自底向上 & 最大似然增长 & BERT, DistilBERT \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{remark}
+在实践中，三种算法产生的词表质量差异不大。选择哪种往往取决于工程生态（GPT 系列用 BPE，Google 系列用 SentencePiece + Unigram）。对于多语言模型，SentencePiece 因其语言无关性而更受欢迎。
+\end{remark}
+
+
+% ============================================================
+\section{Word Embeddings / \cn{词嵌入}}
+\label{ch3:sec:embedding}
+% ============================================================
+
+分词器将文本转换为整数序列后，下一个问题是：如何让神经网络理解这些整数？答案是通过\vocabterm{embedding matrix}{嵌入矩阵}将每个整数映射为一个稠密向量。
+
+\subsection{Embedding Matrix / \cn{嵌入矩阵}}
+
+\begin{definition}{Embedding Matrix / 嵌入矩阵}{ch3:def:embedding-matrix}
+嵌入矩阵 $E \in \mathbb{R}^{V \times d}$ 是一个可学习的参数矩阵，其中 $V$ 是词表大小，$d$ 是嵌入维度。对于 token id $x \in \{0, 1, \dots, V-1\}$，其嵌入向量为 $E$ 的第 $x$ 行：
+\[
+  \bm{e}_x = E[x, :] \in \mathbb{R}^d
+\]
+这个操作本质上是\textbf{查表}（table lookup），不涉及矩阵乘法。
+\end{definition}
+
+\begin{remark}
+从数学上看，embedding 查表等价于 one-hot 向量乘以嵌入矩阵：
+\[
+  \bm{e}_x = E^\top \bm{o}_x
+\]
+其中 $\bm{o}_x \in \mathbb{R}^V$ 是 token $x$ 对应的 one-hot 列向量，$E^\top \in \mathbb{R}^{d \times V}$，结果为 $\mathbb{R}^d$ 列向量。但在实现中\textbf{不会}真的构造 one-hot 向量再做矩阵乘法——直接索引第 $x$ 行效率更高。
+\end{remark}
+
+% ── TikZ 图5：Embedding 查表过程 ──
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  cell/.style={draw, minimum width=0.8cm, minimum height=0.55cm, font=\scriptsize,
+               inner sep=1pt},
+  lbl/.style={font=\small\bfseries},
+]
+  % Token IDs
+  \node[lbl, color=defblue] at (-2.5, 3.5) {Token IDs:};
+  \foreach \id/\i in {15496/0, 995/1, 0/2} {
+    \node[cell, fill=lightblue, minimum width=1.4cm] (tok\i) at (\i*1.8, 3.5) {\id};
+  }
+
+  % Embedding matrix
+  \node[lbl, color=defblue] at (-2.5, 1.5) {$E \in \mathbb{R}^{V \times d}$};
+
+  % Draw matrix
+  \foreach \r in {0,...,5} {
+    \foreach \c in {0,...,4} {
+      \pgfmathsetmacro{\val}{random(1,99)/100}
+      \pgfmathtruncatemacro{\ishighlight}{\r==2 ? 1 : 0}
+      \ifnum\ishighlight=1
+        \node[cell, fill=lightyellow] at (\c*0.85, 1.5-\r*0.6) {};
+      \else
+        \node[cell, fill=bgcard] at (\c*0.85, 1.5-\r*0.6) {};
+      \fi
+    }
+  }
+
+  % Row labels
+  \node[font=\scriptsize, color=textmuted] at (-0.7, 1.5) {0};
+  \node[font=\scriptsize, color=textmuted] at (-0.7, 0.9) {1};
+  \node[font=\scriptsize, color=textmuted] at (-0.7, 0.3) {2};
+  \node[font=\scriptsize, color=textmuted] at (-0.7, -0.3) {$\vdots$};
+  \node[font=\scriptsize, color=textmuted] at (-0.7, -0.9) {$V{-}2$};
+  \node[font=\scriptsize, color=textmuted] at (-0.7, -1.5) {$V{-}1$};
+
+  % Arrow from token to row
+  \draw[-{Stealth}, thick, color=redprimary, dashed] (tok0.south) -- (0.5, 2.0)
+    node[midway, right, font=\scriptsize, color=redprimary] {$\text{lookup}$};
+
+  % Column label
+  \node[font=\scriptsize, color=textmuted] at (1.7, 2.2) {$d \text{ \cn{维}}$};
+  \draw[{Stealth}-{Stealth}, color=textmuted] (0, 2.1) -- (3.4, 2.1);
+
+  % Output vectors
+  \node[lbl, color=defblue] at (6.5, 1.5) {\text{Output:}};
+  \node[cell, fill=lightyellow, minimum width=2cm, minimum height=0.8cm,
+        font=\small] at (6.5, 0.5) {$\bm{e}_{15496} \in \mathbb{R}^d$};
+  \node[cell, fill=lightyellow, minimum width=2cm, minimum height=0.8cm,
+        font=\small] at (6.5, -0.5) {$\bm{e}_{995} \in \mathbb{R}^d$};
+  \node[cell, fill=lightyellow, minimum width=2cm, minimum height=0.8cm,
+        font=\small] at (6.5, -1.5) {$\bm{e}_{0} \in \mathbb{R}^d$};
+
+  \draw[-{Stealth}, thick, color=textbody] (4.2, 0.3) -- (5.3, 0.5);
+
+\end{tikzpicture}
+\caption{Embedding 查表：将 token id 映射为稠密向量}
+\label{ch3:fig:embedding-lookup}
+\end{figure}
+
+
+\subsection{Embedding Dimension / \cn{嵌入维度的选择}}
+
+嵌入维度 $d$ 是一个重要的超参数：
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{模型} & \textbf{词表大小 $V$} & \textbf{嵌入维度 $d$} \\
+\midrule
+GPT-2 Small & 50,257 & 768 \\
+GPT-3 (175B) & 50,257 & 12,288 \\
+LLaMA-2 7B & 32,000 & 4,096 \\
+LLaMA-3 8B & 128,256 & 4,096 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{remark}
+嵌入矩阵的参数量为 $V \times d$。以 LLaMA-3 8B 为例，$128{,}256 \times 4{,}096 \approx 5.25 \times 10^8$，即嵌入层就占了约 5 亿参数——占总参数量的约 6.5\%。这就是词表大小需要权衡的原因之一。
+\end{remark}
+
+\subsection{Embedding Properties / \cn{嵌入向量的性质}}
+
+经过训练后，嵌入向量会自动习得一些有趣的性质：
+
+\begin{enumerate}
+  \item \textbf{语义相似性}：意思相近的词，其嵌入向量在空间中距离较近。例如 ``king'' 和 ``queen'' 的嵌入会比 ``king'' 和 ``apple'' 更接近。
+
+  \item \textbf{线性关系}：经典的 Word2Vec 发现，嵌入空间中存在近似线性的语义关系：
+  \[
+    \bm{e}_{\text{king}} - \bm{e}_{\text{man}} + \bm{e}_{\text{woman}} \approx \bm{e}_{\text{queen}}
+  \]
+
+  \item \textbf{聚类结构}：同一语义类别的词（如国家名、动物名）在嵌入空间中形成聚类。
+\end{enumerate}
+
+\begin{warningbox}[子词嵌入 vs 词嵌入]
+需要区分两个时代：
+\begin{itemize}
+  \item \textbf{Word2Vec / GloVe 时代}（2013--2018）：每个完整的词有一个嵌入向量。存在 OOV 问题。
+  \item \textbf{BPE + LLM 时代}（2018--至今）：每个\textbf{子词} token 有一个嵌入向量。没有 OOV 问题。一个词可能由多个子词 token 组成，其``语义''通过 Transformer 的上下文建模来整合。
+\end{itemize}
+\end{warningbox}
+
+\subsection{Weight Tying / \cn{权重绑定}}
+
+许多语言模型会将\textbf{输入嵌入矩阵}和\textbf{输出层的权重矩阵}共享（称为 weight tying）。输出层需要将隐藏状态 $\bm{h} \in \mathbb{R}^d$ 映射回词表大小的 logits：
+\[
+  \text{logits} = \bm{h} \cdot E^\top \in \mathbb{R}^V
+\]
+
+\begin{definition}{Weight Tying / 权重绑定}{ch3:def:weight-tying}
+\vocabterm{Weight tying}{权重绑定}指让模型的输入嵌入矩阵 $E \in \mathbb{R}^{V \times d}$ 和输出投影矩阵 $W_{\text{out}} \in \mathbb{R}^{V \times d}$ 共享同一组参数。优势有二：
+\begin{itemize}
+  \item 减少 $V \times d$ 个参数（对小模型来说显著）。
+  \item 输出 logit 可以解读为隐藏状态与各 token 嵌入的\textbf{相似度}——概率最高的下一个 token 就是嵌入与当前隐藏状态最``像''的那个。
+\end{itemize}
+\end{definition}
+
+\begin{remark}
+注意：并非所有模型都使用 weight tying。例如 LLaMA 系列\textbf{不}共享输入输出嵌入。是否共享取决于模型规模和工程权衡。
+\end{remark}
+
+
+% ============================================================
+\section{Vocabulary Size Trade-offs / \cn{词汇表大小的权衡}}
+\label{ch3:sec:vocab-tradeoff}
+% ============================================================
+
+词表大小 $V$ 是分词器设计中最重要的超参数。它涉及多个维度的权衡：
+
+\subsection{The Trade-off / \cn{核心权衡}}
+
+% ── TikZ 图6：词汇表大小权衡 ──
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  scale=0.9,
+  box/.style={draw, rounded corners=4pt, text width=4.2cm, align=left, font=\small,
+              inner sep=6pt, minimum height=2.5cm},
+]
+  % 左侧：词表太小
+  \node[box, fill=lightblue] (small) at (0, 0) {
+    \textbf{词表太小}（$V < 16$K）\\[4pt]
+    $+$ 嵌入参数少\\
+    $+$ 每个 token 训练充分\\[4pt]
+    $-$ 压缩比低，序列长\\
+    $-$ 注意力计算量大\\
+    $-$ 有效上下文短
+  };
+
+  % 右侧：词表太大
+  \node[box, fill=lightyellow] (large) at (7, 0) {
+    \textbf{词表太大}（$V > 200$K）\\[4pt]
+    $+$ 压缩比高\\
+    $+$ 单 token 语义丰富\\[4pt]
+    $-$ 嵌入参数爆炸\\
+    $-$ 长尾 token 训练不足\\
+    $-$ 稀有 token 表示差
+  };
+
+  % 中间：甜点区
+  \node[draw, rounded corners=4pt, fill=lightgreen, text width=3.2cm, align=center,
+        font=\small, inner sep=6pt, minimum height=2cm] (sweet) at (3.5, -3.5) {
+    \textbf{甜点区}\\
+    $V = 32$K $\sim$ 128K\\[4pt]
+    GPT-2: 50K\\
+    LLaMA-2: 32K\\
+    LLaMA-3: 128K
+  };
+
+  % Arrows
+  \draw[-{Stealth}, thick, color=redprimary] (small.south) -- (sweet.north west);
+  \draw[-{Stealth}, thick, color=redprimary] (large.south) -- (sweet.north east);
+
+\end{tikzpicture}
+\caption{词汇表大小的权衡：太小则序列长，太大则参数爆炸，32K--128K 是主流选择}
+\label{ch3:fig:vocab-tradeoff}
+\end{figure}
+
+\begin{definition}{Vocabulary Size Trade-off / 词表大小权衡}{ch3:def:vocab-tradeoff}
+词表大小 $V$ 的选择涉及以下维度的权衡：
+\begin{enumerate}
+  \item \textbf{压缩比 vs 参数量}：$V$ 越大，压缩比越高，但嵌入矩阵的参数量 $V \times d$ 也越大。
+  \item \textbf{覆盖 vs 充分训练}：$V$ 越大，能覆盖更多模式，但长尾 token 在训练数据中出现太少，嵌入学不好。
+  \item \textbf{单语 vs 多语言}：多语言模型需要更大的词表来公平覆盖各语言（如 LLaMA-3 将词表从 32K 扩大到 128K 以改善非英语性能）。
+\end{enumerate}
+\end{definition}
+
+\subsection{Parameter Budget / \cn{参数预算视角}}
+
+从参数预算的角度理解词表大小：
+
+\begin{example}{Embedding Parameter Count / 嵌入层参数量计算}{ch3:ex:param-count}
+假设嵌入维度 $d = 4096$：
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+$V$ & \text{嵌入参数量} & \text{占 7B 模型比例} \\
+\midrule
+32,000 & 131M & 1.9\% \\
+50,000 & 205M & 2.9\% \\
+128,000 & 524M & 7.5\% \\
+256,000 & 1,049M & 15.0\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+可以看到，词表从 32K 增大到 256K，嵌入层参数量从 1.9\% 暴增到 15\%。如果不使用 weight tying（即输入输出嵌入不共享），这些数字还要翻倍。
+\end{example}
+
+\subsection{Multilingual Consideration / \cn{多语言考量}}
+
+\begin{keypoint}
+对于多语言模型，词表大小直接影响不同语言的``公平性''：
+\begin{itemize}
+  \item 如果词表太小，高频的英文模式会占据大部分位置，中文/日文/阿拉伯文等语言的压缩比很差。
+  \item 同样的语义内容，中文可能需要比英文多 2--3 倍的 token，导致中文用户的有效上下文长度只有英文用户的 $1/2$ 到 $1/3$。
+  \item LLaMA-3 将词表从 32K 扩大到 128K 的主要动机之一，就是改善非英语语言的 token 效率。
+\end{itemize}
+\end{keypoint}
+
+\subsection{Tokenizer-Free Approaches / \cn{无分词器方法}}
+
+直接在字节上建模是\textbf{哲学上更优雅}的方案——不需要分词器这个``外挂''，不会漏掉罕见字符，也不会对某些语言产生系统性歧视。已有的尝试包括：
+
+\begin{center}
+\begin{tabular}{@{}llp{7cm}@{}}
+\toprule
+\textbf{方法} & \textbf{年份} & \textbf{核心思想} \\
+\midrule
+ByT5 & 2021 & Google 的字节级 T5，直接在字节上训练 \\
+MegaByte & 2023 & 分层建模：局部小模型处理字节，全局大模型处理 patch \\
+BLT & 2024 & Meta 的 Byte Latent Transformer，动态 patch 长度 \\
+T-Free & 2024 & 无 tokenizer，在嵌入空间直接处理字符 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{remark}
+截至目前，这些无分词器方法\textbf{均未在前沿规模上被验证}。分词仍然是一个``必要之恶''（necessary evil）——它引入了工程复杂性和语言偏见，但带来的压缩效率是当前硬件条件下不可或缺的。
+\end{remark}
+
+
+% ============================================================
+\section{Practical Considerations / \cn{实践要点}}
+\label{ch3:sec:practical}
+% ============================================================
+
+\subsection{Why GPT-4 Can't Count Letters / \cn{为什么 GPT-4 数不对字母}}
+
+一个经典的例子：问 GPT-4 ``\texttt{strawberry} 里有几个 \texttt{r}？''，它往往会答错。原因不在于模型``不会数数''，而在于\textbf{分词}。
+
+\begin{example}{Strawberry Problem / Strawberry 问题}{ch3:ex:strawberry}
+\texttt{"strawberry"} 在 GPT-4 的分词器中被切成：
+\begin{center}
+  \texttt{["str", "aw", "berry"]}
+\end{center}
+模型看到的是 3 个 token，而不是 10 个字母。它\textbf{从未``看到''过单独的字母}——模型需要从子词的嵌入中``推理''出字母级别的信息，这是困难的。
+
+这个例子完美地说明了分词为什么重要：分词器的选择直接决定了模型能``看到''什么、看不到什么。
+\end{example}
+
+\subsection{Training vs Inference Tokenizer / \cn{训练与推理时的分词器}}
+
+\begin{warningbox}[分词器不可变]
+一旦模型训练完成，其分词器就\textbf{不能更换}——因为嵌入矩阵是针对特定词表训练的。更换分词器意味着：
+\begin{itemize}
+  \item 所有嵌入向量失去意义（新 token id 对应的行是随机初始化的）。
+  \item 模型需要重新训练或至少大幅微调。
+\end{itemize}
+这就是为什么分词器的选择是一个\textbf{在训练最开始就要慎重决定}的设计决策。
+\end{warningbox}
+
+\subsection{Main Tokenizers in Practice / \cn{主流分词器一览}}
+
+\begin{center}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+\textbf{模型} & \textbf{分词库} & $V$ & \textbf{算法} \\
+\midrule
+GPT-2 & tiktoken & 50,257 & BPE \\
+GPT-3.5/4 & tiktoken (cl100k) & 100,256 & BPE \\
+GPT-4o & tiktoken (o200k) & 200,019 & BPE \\
+BERT & WordPiece & 30,522 & WordPiece \\
+T5 & SentencePiece & 32,000 & Unigram \\
+LLaMA-2 & SentencePiece & 32,000 & BPE \\
+LLaMA-3 & tiktoken & 128,256 & BPE \\
+Qwen-2 & tiktoken & 151,936 & BPE \\
+DeepSeek-V3 & custom & 129,280 & BPE \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ── TikZ 图7：词表大小演进时间线 ──
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  scale=0.85,
+  node distance=0.3cm,
+  dot/.style={circle, fill=redprimary, inner sep=2pt},
+  lbl/.style={font=\scriptsize, color=textbody, text width=2cm, align=center},
+]
+  % Timeline axis
+  \draw[-{Stealth}, thick, color=textmuted] (0, 0) -- (14, 0);
+
+  % Time points
+  \foreach \x/\year in {1/2018, 3.5/2019, 6/2023, 8.5/2024, 11/2024, 13/2025} {
+    \draw[thick, color=textmuted] (\x, -0.15) -- (\x, 0.15);
+    \node[font=\scriptsize, color=textmuted, below] at (\x, -0.2) {\year};
+  }
+
+  % Models
+  \node[dot] at (1, 0) {};
+  \node[lbl, above=0.1cm] at (1, 0.2) {BERT\\30K};
+
+  \node[dot] at (3.5, 0) {};
+  \node[lbl, above=0.1cm] at (3.5, 0.2) {GPT-2\\50K};
+
+  \node[dot] at (6, 0) {};
+  \node[lbl, above=0.1cm] at (6, 0.2) {GPT-4\\100K};
+
+  \node[dot] at (8.5, 0) {};
+  \node[lbl, above=0.1cm] at (8.5, 0.2) {LLaMA-3\\128K};
+
+  \node[dot] at (11, 0) {};
+  \node[lbl, above=0.1cm] at (11, 0.2) {Qwen-2\\152K};
+
+  \node[dot] at (13, 0) {};
+  \node[lbl, above=0.1cm] at (13, 0.2) {GPT-4o\\200K};
+
+  % Trend arrow
+  \draw[-{Stealth}, thick, dashed, color=redprimary] (1, -1.0) -- (13, -1.0);
+  \node[font=\small\bfseries, color=redprimary] at (7, -1.5) {$\text{趋势：词表越来越大}$};
+
+\end{tikzpicture}
+\caption{主流模型词表大小的演进：从 30K 到 200K 的增长趋势}
+\label{ch3:fig:vocab-timeline}
+\end{figure}
+
+
+% ============================================================
+\section{Chapter Summary / \cn{本章小结}}
+\label{ch3:sec:summary}
+% ============================================================
+
+\begin{keypoint}
+本章要点回顾：
+\begin{enumerate}
+  \item \textbf{分词是 LLM 的 I/O 边界}：语言模型处理整数序列，分词器负责字符串与整数之间的可逆映射。
+  \item \textbf{压缩比是核心指标}：直接决定有效上下文长度和计算效率。
+  \item \textbf{三种朴素方案各有缺陷}：字符（词表大）、字节（序列长）、词（OOV 问题）。
+  \item \textbf{BPE 是当今主流}：从字节出发，贪心合并最频繁的 pair，兼具可控词表、高压缩比和无 OOV。
+  \item \textbf{替代算法}：Unigram LM（自顶向下削减）和 WordPiece（按似然增长合并）各有适用场景。
+  \item \textbf{嵌入矩阵}将 token id 映射为稠密向量，是模型理解语言的第一步。
+  \item \textbf{词表大小是关键权衡}：压缩比 vs 参数量 vs 训练充分度 vs 多语言公平性。
+  \item \textbf{分词器一旦确定不可更换}——它是训练最开始就要慎重决定的设计决策。
+\end{enumerate}
+\end{keypoint}
+
+\begin{exercise}{Chapter 3 Exercises / 第三章练习}{ch3:exercises}
+\begin{enumerate}
+  \item 给定字符串 \texttt{"aaabdaaabac"}，手动执行 3 轮 BPE 合并。写出每轮合并的 pair、新 token id 和合并后的序列。
+
+  \item 解释为什么 BPE 分词器对中文文本的压缩比通常低于英文文本。如果你要设计一个中英双语 LLM 的分词器，会如何设置词表大小？
+
+  \item 假设一个模型的嵌入维度为 $d = 2048$，不使用 weight tying。计算词表大小分别为 32K、64K、128K 时，嵌入相关的总参数量。
+
+  \item 比较 BPE 和 Unigram LM 的训练策略。在什么场景下 Unigram LM 可能优于 BPE？
+
+  \item （思考题）如果有一天硬件能力允许在纯字节上训练前沿规模的模型，分词器是否会被完全淘汰？哪些分词器的功能可能仍然有价值？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{第 1 题}：
+
+初始序列（字节）：\texttt{[a, a, a, b, d, a, a, a, b, a, c]}
+
+\begin{itemize}
+  \item \textbf{第 1 轮}：最频繁对 $(a, a)$ 出现 4 次（含重叠计数）。合并为 256（左到右非重叠替换，实际合并 2 处）。\\
+    序列变为：\texttt{[256, a, b, d, 256, a, b, a, c]}（其中 \texttt{256} $=$ \texttt{aa}）。
+  \item \textbf{第 2 轮}：统计后最频繁对为 $(256, a)$（即 \texttt{aaa}），出现 2 次。合并为 257。\\
+    序列变为：\texttt{[257, b, d, 257, b, a, c]}。
+  \item \textbf{第 3 轮}：最频繁对为 $(257, b)$（即 \texttt{aaab}），出现 2 次。合并为 258。\\
+    序列变为：\texttt{[258, d, 258, a, c]}。
+\end{itemize}
+
+\textbf{第 3 题}：
+
+不使用 weight tying 时，嵌入参数量 $= 2 \times V \times d$（输入 + 输出各一份）：
+\begin{itemize}
+  \item $V = 32$K：$2 \times 32{,}000 \times 2{,}048 = 131$M
+  \item $V = 64$K：$2 \times 64{,}000 \times 2{,}048 = 262$M
+  \item $V = 128$K：$2 \times 128{,}000 \times 2{,}048 = 524$M
+\end{itemize}
+\end{solution}

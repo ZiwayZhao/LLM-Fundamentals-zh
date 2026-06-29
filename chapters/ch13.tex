@@ -1,0 +1,958 @@
+\chapter{Evaluation / \cn{评估}}
+\label{ch:evaluation}
+
+% ── 本章要点 ──
+\begin{examtip}[本章知识要点]
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{节} & \textbf{内容} \\
+\midrule
+\S\ref{sec:ch13-ppl} 困惑度与交叉熵 & Perplexity, Cross-Entropy Loss, Bits-Per-Byte \\
+\S\ref{sec:ch13-benchmarks} 基准测试 & MMLU, HumanEval, GSM8K, MATH, ARC, HellaSwag, GPQA \\
+\S\ref{sec:ch13-methods} 评估方法 & Few-shot, Zero-shot, Chain-of-Thought, Self-Consistency \\
+\S\ref{sec:ch13-llm-judge} LLM-as-Judge & AlpacaEval, MT-Bench, IFEval, 偏见分析 \\
+\S\ref{sec:ch13-human} 人类评估 & Chatbot Arena, ELO 评分系统 \\
+\S\ref{sec:ch13-challenges} 评估的挑战 & 数据污染, 刷榜, 基准饱和 \\
+\bottomrule
+\end{tabularx}
+\end{examtip}
+
+% ── 词汇表 ──
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch13:vocab}
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{English} & \textbf{中文} & \textbf{首次出现} \\
+\midrule
+perplexity & 困惑度 & \S\ref{sec:ch13-ppl} \\
+cross-entropy loss & 交叉熵损失 & \S\ref{sec:ch13-ppl} \\
+bits-per-byte & 每字节比特数 & \S\ref{sec:ch13-bpb} \\
+benchmark & 基准测试 & \S\ref{sec:ch13-benchmarks} \\
+data contamination & 数据污染 & \S\ref{sec:ch13-contamination} \\
+few-shot prompting & 少样本提示 & \S\ref{sec:ch13-fewshot} \\
+zero-shot prompting & 零样本提示 & \S\ref{sec:ch13-fewshot} \\
+chain-of-thought & 思维链 & \S\ref{sec:ch13-cot} \\
+self-consistency & 自我一致性 & \S\ref{sec:ch13-cot} \\
+LLM-as-Judge & 模型裁判 & \S\ref{sec:ch13-llm-judge} \\
+log-likelihood scoring & 对数似然评分 & \S\ref{sec:ch13-scoring} \\
+generation scoring & 生成式评分 & \S\ref{sec:ch13-scoring} \\
+pass@k & 通过率@k & \S\ref{sec:ch13-code-bench} \\
+ELO rating & ELO 评分 & \S\ref{sec:ch13-elo} \\
+benchmark saturation & 基准饱和 & \S\ref{sec:ch13-saturation} \\
+\bottomrule
+\end{tabularx}
+\end{vocab}
+
+训练一个大语言模型之后，如何判断它的质量？这个看似简单的问题实际上极其复杂。语言模型的输出是开放式的自然语言，没有唯一的``正确答案''。本章系统介绍 LLM 评估的核心方法：从最基础的困惑度指标，到标准化基准测试，再到利用 LLM 自身作为裁判和人类偏好投票的前沿方法。
+
+\begin{keypoint}
+评估 LLM 的核心挑战在于：\textbf{我们想测什么能力}？\vocabterm{Perplexity}{困惑度}测的是 next-token 预测；多选题测的是知识覆盖；生成式任务测的是推理与创造；\vocabterm{LLM-as-Judge}{模型裁判}和\vocabterm{Arena ELO}{竞技场评分}则试图捕捉人类偏好。每种方法都有适用范围和局限性，综合使用才能全面衡量模型能力。
+\end{keypoint}
+
+% ── TikZ 图 1：评估方法全景 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=1.2cm and 1.5cm,
+    box/.style={rectangle, rounded corners=4pt, draw=defblue, fill=lightblue,
+                minimum width=3.2cm, minimum height=0.9cm,
+                font=\small\bfseries, text=textmain, align=center},
+    catbox/.style={rectangle, rounded corners=6pt, draw=redprimary, fill=bgaccent,
+                   minimum width=3.8cm, minimum height=1cm,
+                   font=\normalsize\bfseries, text=redprimary, align=center},
+    arr/.style={-{Stealth[length=5pt]}, thick, color=textmuted}
+]
+% 中心节点
+\node[catbox] (center) {\text{LLM 评估方法}};
+
+% 左上：内在指标
+\node[box, above left=1.5cm and 2.5cm of center] (ppl) {Perplexity\\(PPL / BPB)};
+% 右上：基准测试
+\node[box, above right=1.5cm and 2.5cm of center] (bench) {\text{基准测试}\\(Benchmarks)};
+% 左下：模型评估
+\node[box, below left=1.5cm and 2.5cm of center] (judge) {LLM-as-Judge\\(\text{模型裁判})};
+% 右下：人类评估
+\node[box, below right=1.5cm and 2.5cm of center] (human) {\text{人类评估}\\(Arena ELO)};
+
+% 子节点
+\node[rectangle, rounded corners=3pt, fill=lightgreen, draw=thmgreen,
+      font=\scriptsize, text=textmain, below=0.3cm of ppl, align=center]
+      (ppl-sub) {\text{交叉熵损失}\\bits-per-byte};
+\node[rectangle, rounded corners=3pt, fill=lightgreen, draw=thmgreen,
+      font=\scriptsize, text=textmain, below=0.3cm of bench, align=center]
+      (bench-sub) {MMLU / HumanEval\\GSM8K / MATH};
+\node[rectangle, rounded corners=3pt, fill=lightgreen, draw=thmgreen,
+      font=\scriptsize, text=textmain, below=0.3cm of judge, align=center]
+      (judge-sub) {AlpacaEval\\MT-Bench / IFEval};
+\node[rectangle, rounded corners=3pt, fill=lightgreen, draw=thmgreen,
+      font=\scriptsize, text=textmain, below=0.3cm of human, align=center]
+      (human-sub) {Chatbot Arena\\\text{用户投票}};
+
+% 连线
+\draw[arr] (center) -- (ppl);
+\draw[arr] (center) -- (bench);
+\draw[arr] (center) -- (judge);
+\draw[arr] (center) -- (human);
+
+% 标注坐标轴
+\node[font=\scriptsize\color{textmuted}, above=3.8cm of center] {\text{自动化程度高}};
+\node[font=\scriptsize\color{textmuted}, below=3.8cm of center] {\text{贴近真实偏好}};
+\node[font=\scriptsize\color{textmuted}, left=5.5cm of center, rotate=90, anchor=south] {\text{客观可量化}};
+\node[font=\scriptsize\color{textmuted}, right=5.5cm of center, rotate=-90, anchor=south] {\text{开放灵活}};
+\end{tikzpicture}
+\caption{LLM 评估方法全景图。从左上角的\text{困惑度}（完全自动、客观）到右下角的\text{人类评估}（贴近真实、但昂贵），不同方法在自动化和真实性之间形成权衡。}
+\label{fig:ch13-eval-overview}
+\end{figure}
+
+
+% ============================================================
+\section{Perplexity and Cross-Entropy Loss / \cn{困惑度与交叉熵损失}}
+\label{sec:ch13-ppl}
+% ============================================================
+
+评估语言模型最基础的指标是\vocabterm{perplexity}{困惑度}。它直接衡量模型对语料的拟合质量——模型越能准确预测下一个 token，困惑度越低。
+
+\subsection{Cross-Entropy Loss / \cn{交叉熵损失}}
+
+给定文本序列 $x_1, x_2, \ldots, x_N$，语言模型 $\pi$ 的\vocabterm{cross-entropy loss}{交叉熵损失}定义为：
+\begin{equation}
+\mathcal{L}_{\text{CE}} = -\frac{1}{N} \sum_{t=1}^{N} \log \pi(x_t \mid x_{<t})
+\label{eq:ch13-ce}
+\end{equation}
+其中 $\pi(x_t \mid x_{<t})$ 是模型在给定前文 $x_{<t} = (x_1, \ldots, x_{t-1})$ 条件下预测第 $t$ 个 token 的概率。交叉熵损失是训练阶段的优化目标，也是评估阶段最直接的指标。
+
+\begin{definition}{Cross-Entropy Loss / 交叉熵损失}{ch13:def:ce-loss}
+\vocabterm{Cross-entropy loss}{交叉熵损失}衡量模型预测的概率分布 $\pi(\cdot \mid x_{<t})$ 与真实分布（one-hot）之间的差异。对于自回归语言模型：
+\[
+\mathcal{L}_{\text{CE}} = -\frac{1}{N}\sum_{t=1}^{N} \log \pi(x_t \mid x_{<t})
+\]
+损失越低，说明模型对训练/测试数据的拟合越好。在信息论中，它等价于用模型分布编码真实数据所需的平均比特数（以 $\log_2$ 为底时）。
+\end{definition}
+
+\subsection{Perplexity / \cn{困惑度}}
+
+\vocabterm{Perplexity}{困惑度}是交叉熵损失的指数形式：
+
+\begin{equation}
+\text{PPL}(\pi; x) = \exp\!\left(-\frac{1}{N}\sum_{t=1}^{N}\log \pi(x_t \mid x_{<t})\right) = \exp(\mathcal{L}_{\text{CE}})
+\label{eq:ch13-ppl}
+\end{equation}
+
+\begin{definition}{Perplexity / 困惑度}{ch13:def:ppl}
+\vocabterm{Perplexity}{困惑度}直观地衡量模型在预测下一个 token 时的``不确定性''——PPL $= k$ 意味着模型在每一步平均面临 $k$ 个等可能的候选。
+\begin{itemize}
+    \item PPL $= 1$：模型\textbf{完美预测}每个 token（概率 $= 1$）
+    \item PPL $= V$（$V$ 为词表大小）：模型完全随机猜测（均匀分布）
+    \item PPL \textbf{越低越好}
+\end{itemize}
+\end{definition}
+
+\begin{remark}
+PPL 与交叉熵的关系可类比为温度的摄氏度和开尔文——它们携带相同的信息，只是尺度不同。在实践中，训练过程通常监控交叉熵损失（因为它是优化目标），而论文中报告结果时使用 PPL（因为它更直观）。
+\end{remark}
+
+\subsection{The Compression Perspective / \cn{压缩视角}}
+
+PPL 有深刻的信息论意义。将对数底从 $e$ 换成 $2$：
+\[
+\text{每 token 平均比特数} = \frac{1}{N}\sum_{t=1}^{N} -\log_2 \pi(x_t \mid x_{<t}) = \log_2 \text{PPL}
+\]
+这意味着语言建模本质上就是\textbf{压缩}：更低的 PPL 等价于更好的无损压缩率。一个 PPL $= 10$ 的模型平均需要 $\log_2 10 \approx 3.32$ bits 编码每个 token。
+
+\begin{keypoint}
+语言建模 $=$ 压缩。更低的困惑度意味着模型能用更少的比特编码文本，即对语言结构有更好的理解。这也是为什么 Scaling Law 研究通常以交叉熵损失（等价于 $\log$ PPL）作为主要指标。
+\end{keypoint}
+
+\subsection{Bits-Per-Byte (BPB)}
+\label{sec:ch13-bpb}
+
+PPL 有一个重要局限：\textbf{不可跨分词器比较}。
+
+\begin{warningbox}[PPL 的跨分词器陷阱]
+考虑两个模型：
+\begin{itemize}
+    \item 模型 A：词表 32K，平均每个 token 覆盖 3 个字节
+    \item 模型 B：词表 128K，平均每个 token 覆盖 5 个字节
+\end{itemize}
+对于同一段文本，模型 B 使用的 token 数更少，每个 token 承载更多信息，因此 PPL 自然更高。但这并不意味着模型 B 更差——它只是用了更``粗粒度''的分词。
+\end{warningbox}
+
+解决方案是使用\vocabterm{bits-per-byte}{每字节比特数}（BPB）：
+
+\begin{equation}
+\text{BPB} = \frac{\log_2 \text{PPL} \times N_{\text{tokens}}}{N_{\text{bytes}}}
+\label{eq:ch13-bpb}
+\end{equation}
+
+BPB 将压缩质量归一化到原始字节层面，与分词器无关。典型值：GPT-3 级别约 $0.8 \sim 1.0$ BPB。
+
+\begin{example}{PPL vs BPB}{ch13:ex:ppl-bpb}
+对于一段 1000 字节的英文文本：
+\begin{itemize}
+    \item 模型 A（BPE-32K）：编码为 250 tokens，PPL $= 8$
+    \item 模型 B（BPE-128K）：编码为 150 tokens，PPL $= 15$
+\end{itemize}
+直接比较 PPL：A 远优于 B（$8 \ll 15$）。
+
+但计算 BPB：
+\[
+\text{BPB}_A = \frac{\log_2 8 \times 250}{1000} = \frac{3 \times 250}{1000} = 0.75
+\]
+\[
+\text{BPB}_B = \frac{\log_2 15 \times 150}{1000} = \frac{3.91 \times 150}{1000} = 0.586
+\]
+BPB 显示模型 B 实际上是更好的压缩器！PPL 的差异完全来自分词粒度不同。
+\end{example}
+
+\begin{warningbox}[PPL 不能衡量推理能力]
+PPL 只衡量 next-token 预测的准确性。一个 PPL 极低的模型可能只是很好地记忆了训练数据，但在多步推理、代码生成等任务上表现平庸。评估这些高阶能力需要后续章节介绍的基准测试。
+\end{warningbox}
+
+
+% ============================================================
+\section{Benchmarks / \cn{基准测试}}
+\label{sec:ch13-benchmarks}
+% ============================================================
+
+PPL 只能衡量模型的语言建模质量，无法评估知识、推理、代码生成等具体能力。为此，社区开发了大量标准化\vocabterm{benchmark}{基准测试}。
+
+% ── TikZ 图 2：基准测试分类图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=0.8cm,
+    catbox/.style={rectangle, rounded corners=6pt, draw=redprimary, fill=bgaccent,
+                   minimum width=3cm, minimum height=0.8cm,
+                   font=\small\bfseries, text=redprimary, align=center},
+    benchbox/.style={rectangle, rounded corners=4pt, draw=defblue, fill=lightblue,
+                     minimum width=2.6cm, minimum height=0.65cm,
+                     font=\scriptsize\bfseries, text=textmain, align=center},
+    descbox/.style={rectangle, rounded corners=3pt, fill=bgcard, draw=borderwarm,
+                    minimum width=2.6cm, font=\tiny, text=textbody, align=center},
+    arr/.style={-{Stealth[length=4pt]}, thick, color=textmuted}
+]
+% 顶层分类
+\node[catbox] (mc) at (0,0) {\text{多选题}\\Multiple Choice};
+\node[catbox] (gen) at (5.5,0) {\text{生成式}\\Generation};
+\node[catbox] (open) at (11,0) {\text{开放式}\\Open-ended};
+
+% 多选题下的 benchmarks
+\node[benchbox, below=0.6cm of mc] (mmlu) {MMLU};
+\node[descbox, below=0.15cm of mmlu] (mmlu-d) {57 \text{学科知识}};
+\node[benchbox, below=0.15cm of mmlu-d] (arc) {ARC-Challenge};
+\node[descbox, below=0.15cm of arc] (arc-d) {\text{科学推理}};
+\node[benchbox, below=0.15cm of arc-d] (hella) {HellaSwag};
+\node[descbox, below=0.15cm of hella] (hella-d) {\text{常识续写}};
+\node[benchbox, below=0.15cm of hella-d] (gpqa) {GPQA};
+\node[descbox, below=0.15cm of gpqa] (gpqa-d) {\text{博士级科学}};
+
+% 生成式下的 benchmarks
+\node[benchbox, below=0.6cm of gen] (gsm) {GSM8K};
+\node[descbox, below=0.15cm of gsm] (gsm-d) {\text{小学数学}};
+\node[benchbox, below=0.15cm of gsm-d] (math) {MATH};
+\node[descbox, below=0.15cm of math] (math-d) {\text{竞赛数学}};
+\node[benchbox, below=0.15cm of math-d] (he) {HumanEval};
+\node[descbox, below=0.15cm of he] (he-d) {Python \text{编程}};
+\node[benchbox, below=0.15cm of he-d] (swe) {SWE-Bench};
+\node[descbox, below=0.15cm of swe] (swe-d) {\text{真实工程}};
+
+% 开放式下的 benchmarks
+\node[benchbox, below=0.6cm of open] (alpaca) {AlpacaEval};
+\node[descbox, below=0.15cm of alpaca] (alpaca-d) {LLM \text{打分}};
+\node[benchbox, below=0.15cm of alpaca-d] (mtb) {MT-Bench};
+\node[descbox, below=0.15cm of mtb] (mtb-d) {\text{多轮对话}};
+\node[benchbox, below=0.15cm of mtb-d] (ife) {IFEval};
+\node[descbox, below=0.15cm of ife] (ife-d) {\text{指令跟随}};
+\node[benchbox, below=0.15cm of ife-d] (arena) {Chatbot Arena};
+\node[descbox, below=0.15cm of arena] (arena-d) {\text{人类投票}};
+
+% 连线
+\draw[arr] (mc) -- (mmlu);
+\draw[arr] (gen) -- (gsm);
+\draw[arr] (open) -- (alpaca);
+\end{tikzpicture}
+\caption{主流 LLM 基准测试分类。多选题类评估知识广度，生成式评估推理与编码能力，开放式评估指令跟随与用户偏好。}
+\label{fig:ch13-benchmark-taxonomy}
+\end{figure}
+
+
+\subsection{Multiple-Choice Benchmarks / \cn{多选题类基准}}
+\label{sec:ch13-mc-bench}
+
+多选题类基准是最早也最广泛使用的 LLM 评估方式。它们将评估简化为选择正确选项，便于自动化评分。
+
+\begin{center}
+\begin{tabular}{@{}lp{6.5cm}l@{}}
+\toprule
+\textbf{Benchmark} & \textbf{\text{测试内容}} & \textbf{\text{典型分数}} \\
+\midrule
+\textbf{MMLU} (Hendrycks 2021) & 57 \text{个学科的知识：从高中到专业级} & GPT-4: 86\% \\
+\textbf{ARC-Challenge} & \text{科学推理题（初中难度）} & \text{强模型 }90\%+ \\
+\textbf{HellaSwag} & \text{日常常识续写} & \text{已接近饱和（}>95\%\text{）} \\
+\textbf{WinoGrande} & \text{代词消歧（常识推理）} & \text{强模型 }85\%+ \\
+\textbf{GPQA} (2023) & \text{博士级科学题，防污染设计} & GPT-4o: $\sim$50\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{definition}{MMLU (Massive Multitask Language Understanding)}{ch13:def:mmlu}
+\vocabterm{MMLU}{大规模多任务语言理解}是最广泛使用的 LLM 知识评估基准，包含 57 个学科的约 16,000 道多选题，涵盖从高中数学到临床医学、法律等专业领域。它已成为衡量模型``综合知识水平''的事实标准。
+\end{definition}
+
+\subsection{Scoring Methods / \cn{评分方式}}
+\label{sec:ch13-scoring}
+
+给定一道多选题，有两种根本不同的评估方式：
+
+\textbf{(1) \vocabterm{Log-likelihood scoring}{对数似然评分}}：对每个选项文本计算 $\log \pi(\text{\text{选项文本}} \mid \text{\text{题干}})$，选概率最高的。模型不需要``生成''，只比较概率。
+\begin{itemize}
+    \item \text{优点}：确定性结果，无生成噪声
+    \item \text{缺点}：测的是概率分布，不是决策行为
+\end{itemize}
+
+\textbf{(2) \vocabterm{Generation scoring}{生成式评分}}：让模型真正生成一个选项字母（如``A''或``B''）。
+\begin{itemize}
+    \item \text{优点}：测试实际使用场景
+    \item \text{缺点}：对 prompt 格式敏感，需要精心设计提示
+\end{itemize}
+
+\begin{warningbox}[评分方式的选择影响结果]
+同一模型在同一基准上，log-likelihood 和 generation scoring 可能给出不同的排名。阅读论文时务必注意使用了哪种评分方式。学术比较推荐 log-likelihood（噪声小），生产系统评估推荐 generation（贴近真实使用）。理想情况下两种都报告。
+\end{warningbox}
+
+
+\subsection{Generation Benchmarks / \cn{生成式基准}}
+\label{sec:ch13-gen-bench}
+
+生成式基准要求模型产生完整的答案（而非选择选项），更能反映实际应用中的能力。
+
+\begin{center}
+\begin{tabular}{@{}llp{5cm}@{}}
+\toprule
+\textbf{Benchmark} & \textbf{\text{领域}} & \textbf{\text{评分方式}} \\
+\midrule
+\textbf{GSM8K} (Cobbe 2021) & \text{小学数学} & \text{最终答案精确匹配} \\
+\textbf{MATH} (Hendrycks 2021) & \text{竞赛数学} & SymPy \text{等价判定} \\
+\textbf{HumanEval} (Chen 2021) & Python \text{编程} & \text{单元测试通过率} (pass@k) \\
+\textbf{MBPP} & Python \text{编程} & pass@1 \\
+\textbf{TriviaQA} & \text{开放问答} & \text{模糊字符串匹配} \\
+\textbf{SWE-Bench} (2024) & \text{真实工程问题} & \text{测试套件通过} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsubsection{Exact Match and Its Limitations / \cn{精确匹配及其局限}}
+
+最简单的生成评分方式是\textbf{精确匹配}（exact match）：模型输出是否与标准答案完全一致。但它有三大局限：
+
+\begin{enumerate}
+    \item \textbf{\text{格式敏感}}：对于``$1+1=$?''，模型回答``2''、``The answer is 2''、``Two''都正确，但精确匹配只认一种。解法：用正则表达式或 LLM 提取答案。
+    \item \textbf{\text{部分正确不给分}}：模型前 9 步推理全对但最后一步算错，得 0 分。解法：过程奖励模型（Process Reward Model）。
+    \item \textbf{\text{多种正确形式}}：$\frac{1}{2}$、$0.5$、$50\%$ 都是同一个答案。解法：使用 SymPy 等符号计算引擎判定等价性。
+\end{enumerate}
+
+\subsubsection{Code Benchmarks and pass@k / \cn{代码基准与} pass@k}
+\label{sec:ch13-code-bench}
+
+代码生成有天然的评估优势：可以直接运行单元测试。HumanEval 使用 $\textbf{pass}@k$ 指标：
+
+\begin{definition}{pass@k}{ch13:def:passk}
+对于每道题采样 $n$ 个解，其中 $c$ 个通过所有测试用例。\vocabterm{pass@k}{通过率@k}定义为：
+\[
+\text{pass}@k = \E_{\text{problem}}\!\left[1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}\right]
+\]
+\begin{itemize}
+    \item $k=1$：最严格，只给一次机会——\text{生产环境最相关}
+    \item $k=10$ \text{或} $k=100$：测试模型``能否''解出问题（允许重试）
+\end{itemize}
+\end{definition}
+
+\begin{example}{理解 pass@k}{ch13:ex:passk}
+某模型在一道 HumanEval 题上采样 $n = 20$ 次，其中 $c = 4$ 次通过测试。则：
+\[
+\text{pass}@1 = 1 - \frac{\binom{16}{1}}{\binom{20}{1}} = 1 - \frac{16}{20} = 0.20
+\]
+\[
+\text{pass}@5 = 1 - \frac{\binom{16}{5}}{\binom{20}{5}} = 1 - \frac{4368}{15504} \approx 0.718
+\]
+模型在 pass@1 下只有 20\% 成功率，但 pass@5 下有约 72\% 的概率至少出现一个正确解。生产环境关注 pass@1，而研究中 pass@5 或 pass@10 可以揭示模型的``潜在能力上限''。
+\end{example}
+
+
+% ============================================================
+\section{Evaluation Methods / \cn{评估方法}}
+\label{sec:ch13-methods}
+% ============================================================
+
+模型的评估分数不仅取决于模型本身，还高度依赖\textbf{评估方法}——即如何向模型提供问题和指令。
+
+\subsection{Few-shot vs Zero-shot / \cn{少样本与零样本}}
+\label{sec:ch13-fewshot}
+
+\begin{definition}{Zero-shot and Few-shot Prompting / 零样本与少样本提示}{ch13:def:fewshot}
+\begin{itemize}
+    \item \vocabterm{Zero-shot}{零样本}：直接给模型问题，不提供任何示例。测试模型的``开箱即用''能力。
+    \item \vocabterm{Few-shot}{少样本}：在问题前附加 $k$ 个已解答的示例（通常 $k \in \{3, 5, 8\}$），帮助模型理解任务格式和期望输出。也称为 $k$-shot 或 in-context learning。
+\end{itemize}
+\end{definition}
+
+% ── TikZ 图 3：Few-shot vs Zero-shot 对比 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    promptbox/.style={rectangle, rounded corners=4pt, draw=defblue, fill=lightblue,
+                      text width=6cm, font=\small, text=textmain, align=left,
+                      inner sep=8pt},
+    labelbox/.style={rectangle, rounded corners=3pt, fill=redprimary,
+                     font=\small\bfseries, text=white, inner sep=4pt},
+    ansbox/.style={rectangle, rounded corners=4pt, draw=thmgreen, fill=lightgreen,
+                   text width=6cm, font=\small, text=textmain, align=left,
+                   inner sep=8pt},
+    arr/.style={-{Stealth[length=5pt]}, thick, color=textmuted}
+]
+
+% Zero-shot 列
+\node[labelbox] (zs-label) at (0, 0) {Zero-shot};
+\node[promptbox, below=0.3cm of zs-label] (zs-prompt) {
+\texttt{Q: What is the capital of France?}\\[2pt]
+\texttt{A:}
+};
+\node[ansbox, below=0.3cm of zs-prompt] (zs-ans) {
+\texttt{Paris}
+};
+\draw[arr] (zs-prompt) -- (zs-ans);
+
+% Few-shot 列
+\node[labelbox] (fs-label) at (8, 0) {5-shot};
+\node[promptbox, below=0.3cm of fs-label] (fs-prompt) {
+\texttt{Q: Capital of Germany?}\\
+\texttt{A: Berlin}\\[2pt]
+\texttt{Q: Capital of Japan?}\\
+\texttt{A: Tokyo}\\[2pt]
+\texttt{...} (\text{共 5 个示例})\\[2pt]
+\rule{\linewidth}{0.3pt}\\[2pt]
+\texttt{Q: Capital of France?}\\
+\texttt{A:}
+};
+\node[ansbox, below=0.3cm of fs-prompt] (fs-ans) {
+\texttt{Paris}
+};
+\draw[arr] (fs-prompt) -- (fs-ans);
+
+% 对比标注
+\node[font=\scriptsize\color{textmuted}, below=0.2cm of zs-ans, text width=5cm, align=center]
+    {\text{无示例，直接回答}};
+\node[font=\scriptsize\color{textmuted}, below=0.2cm of fs-ans, text width=5cm, align=center]
+    {\text{通过示例学习格式}};
+\end{tikzpicture}
+\caption{Zero-shot 与 Few-shot 提示对比。Few-shot 通过提供示例帮助模型理解任务格式，通常能显著提升评分。}
+\label{fig:ch13-fewshot-zeroshot}
+\end{figure}
+
+\begin{remark}
+Few-shot 提示的效果取决于模型的 in-context learning 能力。对于经过 instruction tuning 的模型（如 ChatGPT），zero-shot 和 few-shot 的差距通常较小，因为它们已经通过微调学会了理解各种任务格式。对于 base model（未经指令微调），few-shot 的提升通常非常显著。
+\end{remark}
+
+\subsection{Chain-of-Thought (CoT) / \cn{思维链}}
+\label{sec:ch13-cot}
+
+\begin{definition}{Chain-of-Thought Prompting / 思维链提示}{ch13:def:cot}
+\vocabterm{Chain-of-Thought}{思维链}(CoT) 提示要求模型在给出最终答案前，先生成中间推理步骤。最简单的形式是在 prompt 末尾添加 ``Let's think step by step''（Wei et al., 2022）。其核心思想是：将复杂问题分解为多个简单步骤，每一步降低下一步的难度。
+\end{definition}
+
+CoT 的效果可以非常显著：在 GSM8K 上，标准提示（直接回答）准确率约 $\sim$10\%，加上 CoT 后跳升至 50\%+。
+
+\begin{warningbox}[CoT 并非万能]
+CoT 需要模型具备足够强的基础能力。对于较小的模型，CoT 有时反而\textbf{降低}准确率——因为``不够聪明的推理步骤''会引入错误。早期研究（Wei et al., 2022）观察到约 $\geq 60$B 参数时 CoT 才稳定有效，但随着训练方法改进，经指令微调的较小模型（如 7B）也能有效使用 CoT。
+\end{warningbox}
+
+\subsection{Self-Consistency / \cn{自我一致性}}
+
+\vocabterm{Self-Consistency}{自我一致性}（Wang et al., 2022）是对 CoT 的改进：对同一问题采样 $N$ 条不同的 CoT 推理路径，然后对最终答案进行\textbf{多数投票}。
+
+\begin{equation}
+\hat{a} = \arg\max_{a} \sum_{i=1}^{N} \mathbb{1}[\text{CoT}_i \text{ \text{的最终答案}} = a]
+\label{eq:ch13-sc}
+\end{equation}
+
+Self-Consistency 通常能在 CoT 基础上再提升 $\sim$5\% 的准确率。其本质是利用\textbf{测试时计算}（test-time compute）换取准确率——多次采样、选最一致的答案。
+
+\subsection{Best-of-N / \cn{最优采样}}
+
+Best-of-N 是 Self-Consistency 的变体：采样 $N$ 个回答后，不是投票，而是用一个\textbf{奖励模型}（reward model）对每个回答打分，选分数最高的。$N = 64$ 是工业界常用设置，通常可在 CoT 基础上再提升 $\sim$10\%。
+
+\begin{templatebox}[评估方法选择指南]
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{\text{方法}} & \textbf{\text{适用场景}} & \textbf{FLOPs \text{开销}} \\
+\midrule
+Zero-shot & Base model \text{能力测试} & $1\times$ \\
+Few-shot ($k$-shot) & \text{标准评估，学术基准} & $1\times$ \\
+CoT & \text{推理密集型任务（数学、逻辑）} & $\sim 3$--$5\times$ \\
+Self-Consistency@$N$ & \text{高精度需求，有明确答案} & $N\times$ \\
+Best-of-$N$ & \text{开放生成 + 奖励模型} & $N\times$ \\
+\bottomrule
+\end{tabularx}
+\end{templatebox}
+
+
+% ============================================================
+\section{LLM-as-Judge / \cn{模型裁判}}
+\label{sec:ch13-llm-judge}
+% ============================================================
+
+对于开放式任务（``写一首诗''、``解释量子力学''），没有唯一正确答案，传统的精确匹配评分无法使用。一种流行的替代方案是\vocabterm{LLM-as-Judge}{模型裁判}：用一个强大的 LLM（如 GPT-4）为其他模型的输出评分。
+
+\subsection{Common Judge Formats / \cn{常见评分格式}}
+
+\textbf{(1) Pointwise scoring / 逐条打分}：裁判模型为每个回答打 1--10 分。MT-Bench 使用此方式。
+
+\textbf{(2) Pairwise comparison / 成对比较}：裁判模型比较两个回答，选择更好的一个。AlpacaEval 使用此方式。
+
+\textbf{(3) Reference-guided / 参考引导}：提供一个参考答案（如 GPT-4 的回答），裁判判断待评模型的回答是否达到参考水平。
+
+\begin{center}
+\begin{tabular}{@{}lp{5.5cm}l@{}}
+\toprule
+\textbf{Benchmark} & \textbf{\text{评估方式}} & \textbf{\text{裁判类型}} \\
+\midrule
+\textbf{AlpacaEval} 2.0 & 805 \text{条指令，pairwise 比较} & GPT-4 Turbo \\
+\textbf{MT-Bench} & 80 \text{条多轮指令，}1--10 \text{打分} & GPT-4 \\
+\textbf{IFEval} & \text{可程序化验证的指令} & \text{无需裁判} \\
+\textbf{WildBench} & \text{真实问题，}pairwise & LLM judge \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Three Biases of LLM Judges / \cn{模型裁判的三大偏见}}
+
+\begin{definition}{LLM Judge Biases / 模型裁判偏见}{ch13:def:judge-bias}
+使用 LLM 作为裁判存在三种系统性偏见：
+\begin{enumerate}
+    \item \vocabterm{Length bias}{长度偏见}：裁判模型系统性地偏好\textbf{更长}的回答，即使内容相同。AlpacaEval 2.0 引入了 length-controlled win rate 进行修正。
+    \item \vocabterm{Position bias}{位置偏见}：在 pairwise 比较中，先出现的回答被打更高分。解法：交换 A/B 顺序各评一次，取平均。
+    \item \vocabterm{Self-enhancement bias}{自夸偏见}：GPT-4 作为裁判时，倾向于给 GPT-4 自己的输出更高分。解法：使用多个不同的裁判模型投票。
+\end{enumerate}
+\end{definition}
+
+\begin{remark}
+AlpacaEval 2.0 的``长度控制胜率''（length-controlled win rate, LC）是一个重要的方法论进步。它将回答长度差异作为控制变量进行回归分析，得到``如果回答长度相同，模型 A 的胜率是多少''。这有效缓解了长度偏见，使排名更加可靠。
+\end{remark}
+
+\subsection{IFEval: Verifiable Instruction Following / \cn{可验证的指令跟随}}
+
+\vocabterm{IFEval}{可验证指令跟随}是一类特殊的评估方式——它的每道题都可以用\textbf{程序确定性验证}，无需 LLM 裁判：
+
+\begin{itemize}
+    \item ``\text{用恰好 300 字写}'' $\to$ \text{字数统计}
+    \item ``\text{回答以 `Let's' 开头}'' $\to$ \text{字符串检查}
+    \item ``\text{输出 JSON 格式}'' $\to$ \text{解析验证}
+\end{itemize}
+
+IFEval 代表了一条重要的评估思路：\textbf{可程序化验证}——避开 LLM 裁判的所有偏见，同时仍然测试有意义的指令跟随能力。
+
+
+% ============================================================
+\section{Human Evaluation / \cn{人类评估}}
+\label{sec:ch13-human}
+% ============================================================
+
+无论自动评估方法多么精巧，最终我们关心的是模型对\textbf{真实用户}的有用程度。人类评估是评估链的``金标准''。
+
+\subsection{Chatbot Arena and ELO Rating / \cn{竞技场与} ELO \cn{评分}}
+\label{sec:ch13-elo}
+
+\begin{definition}{Chatbot Arena / 聊天竞技场}{ch13:def:arena}
+Chatbot Arena（LMSYS）是目前最有影响力的人类评估平台：
+\begin{enumerate}
+    \item \text{用户输入一个 prompt}
+    \item \text{两个匿名模型各生成一个回答}
+    \item \text{用户选择``谁更好''或``平局''}
+    \item \text{按}\vocabterm{ELO rating}{ELO 评分}\text{系统更新排名}
+\end{enumerate}
+\end{definition}
+
+% ── TikZ 图 4：ELO 评分系统 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=0.8cm,
+    userbox/.style={rectangle, rounded corners=6pt, draw=vocabpurple, fill=lightpurple,
+                    minimum width=2.8cm, minimum height=1cm,
+                    font=\small\bfseries, text=textmain, align=center},
+    modelbox/.style={rectangle, rounded corners=4pt, draw=defblue, fill=lightblue,
+                     minimum width=3cm, minimum height=0.8cm,
+                     font=\small, text=textmain, align=center},
+    judgebox/.style={rectangle, rounded corners=4pt, draw=thmgreen, fill=lightgreen,
+                     minimum width=2.8cm, minimum height=0.8cm,
+                     font=\small\bfseries, text=textmain, align=center},
+    elobox/.style={rectangle, rounded corners=6pt, draw=redprimary, fill=bgaccent,
+                   minimum width=4cm, minimum height=1cm,
+                   font=\small\bfseries, text=redprimary, align=center},
+    arr/.style={-{Stealth[length=5pt]}, thick, color=textmuted}
+]
+
+% 用户
+\node[userbox] (user) {\text{用户输入}\\prompt};
+
+% 两个模型
+\node[modelbox, below left=1.2cm and 1cm of user] (ma) {\text{模型 A}\\(\text{匿名})};
+\node[modelbox, below right=1.2cm and 1cm of user] (mb) {\text{模型 B}\\(\text{匿名})};
+
+% 用户判断
+\node[judgebox, below=2.5cm of user] (judge) {\text{用户选择}\\A \text{胜} / B \text{胜} / \text{平局}};
+
+% ELO 更新
+\node[elobox, below=0.8cm of judge] (elo) {ELO \text{评分更新}\\$R'_A = R_A + K(S_A - E_A)$};
+
+% 连线
+\draw[arr] (user) -- (ma);
+\draw[arr] (user) -- (mb);
+\draw[arr] (ma) -- (judge);
+\draw[arr] (mb) -- (judge);
+\draw[arr] (judge) -- (elo);
+
+% 反馈循环标注
+\node[font=\scriptsize\color{textmuted}, right=0.3cm of elo, text width=3.5cm, align=left]
+    {$E_A = \frac{1}{1 + 10^{(R_B - R_A)/400}}$\\[2pt]
+     $K$: \text{灵敏度常数}\\
+     $S_A$: \text{实际结果}（1/0.5/0）};
+\end{tikzpicture}
+\caption{Chatbot Arena 的 ELO 评分流程。用户盲选更好的回答，系统根据胜负结果更新模型的 ELO 评分。评分差距反映相对能力：差 100 分约等于 64\% 的预期胜率。}
+\label{fig:ch13-elo-system}
+\end{figure}
+
+\begin{theorem}{ELO Rating System / ELO 评分系统}{ch13:thm:elo}
+ELO 评分系统源自国际象棋排名。对于两个模型 A 和 B，模型 A 的预期胜率为：
+\[
+E_A = \frac{1}{1 + 10^{(R_B - R_A)/400}}
+\]
+其中 $R_A, R_B$ 分别是两个模型的当前评分。每场对局后，评分按如下方式更新：
+\[
+R'_A = R_A + K \cdot (S_A - E_A)
+\]
+其中 $S_A$ 是实际结果（$S_A = 1$ \text{表示胜}，$S_A = 0.5$ \text{表示平}，$S_A = 0$ \text{表示负}），$K$ 是灵敏度常数。ELO 差距的含义：$\Delta R = 100$ 对应约 $64\%$ 的预期胜率；$\Delta R = 200$ 对应约 $76\%$；$\Delta R = 400$ 对应约 $91\%$。
+\end{theorem}
+
+\subsection{Strengths and Limitations / \cn{优势与局限}}
+
+\begin{center}
+\begin{tabular}{@{}p{6cm}p{6cm}@{}}
+\toprule
+\textbf{\text{优势}} & \textbf{\text{局限}} \\
+\midrule
+\text{反映真实用户偏好} & \text{成本高昂（需要百万级投票）} \\
+\text{难以被数据污染} & \text{不可复现（用户每次不同）} \\
+\text{贴近生产环境使用} & \text{对技术任务不准（数学/代码）} \\
+\text{匿名设计减少品牌偏见} & \text{用户群体可能有偏差} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{remark}
+Arena ELO 和 MMLU 排名有时不一致。这是因为它们测量的维度不同：MMLU 测试知识广度和准确率；Arena 测试用户感受（有用性、友好性、格式质量）。一个模型可能在 MMLU 上分数很高但用户体验一般（如回答风格生硬），反之亦然。
+\end{remark}
+
+
+% ============================================================
+\section{Challenges of Evaluation / \cn{评估的挑战}}
+\label{sec:ch13-challenges}
+% ============================================================
+
+LLM 评估面临多重根本性挑战。理解这些挑战对于正确解读评估结果至关重要。
+
+\subsection{Data Contamination / \cn{数据污染}}
+\label{sec:ch13-contamination}
+
+\begin{definition}{Data Contamination / 数据污染}{ch13:def:contamination}
+\vocabterm{Data contamination}{数据污染}是指评估数据（测试题）在训练过程中被模型``见过''——模型记住了答案而非学会了能力。这使得评估结果失效：高分可能只反映记忆力而非推理力。
+\end{definition}
+
+\textbf{\text{污染来源}}：
+\begin{itemize}
+    \item Common Crawl 中包含 MMLU 题目的网页副本
+    \item GitHub 上存在以 JSON 格式存储的 benchmark 数据集
+    \item 部分开发者有意将评测数据混入训练集（评测作弊）
+\end{itemize}
+
+% ── TikZ 图 5：数据污染示意图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=0.6cm,
+    databox/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1,
+                    minimum width=3cm, minimum height=0.7cm,
+                    font=\small\bfseries, text=white, align=center},
+    leakbox/.style={rectangle, rounded corners=3pt, draw=redprimary, fill=bgaccent,
+                    minimum width=2.5cm, minimum height=0.6cm,
+                    font=\scriptsize, text=redprimary, align=center,
+                    dashed, thick},
+    plainbox/.style={rectangle, rounded corners=4pt, draw=borderwarm, fill=bgcard,
+                     minimum width=3cm, minimum height=0.7cm,
+                     font=\small, text=textmain, align=center},
+    arr/.style={-{Stealth[length=5pt]}, thick, color=textmuted},
+    darr/.style={-{Stealth[length=5pt]}, thick, color=redprimary, dashed}
+]
+
+% 训练数据
+\node[databox=defblue] (train) {\text{训练数据}};
+\node[plainbox, below=0.5cm of train] (cc) {Common Crawl};
+\node[plainbox, below=0.3cm of cc] (gh) {GitHub};
+\node[plainbox, below=0.3cm of gh] (book) {\text{书籍 / 论文}};
+
+% 模型
+\node[databox=thmgreen, right=4cm of train] (model) {LLM};
+
+% 评测数据
+\node[databox=exorange, right=4cm of model] (eval) {\text{评测数据}};
+\node[plainbox, below=0.5cm of eval] (mmlu) {MMLU};
+\node[plainbox, below=0.3cm of mmlu] (gsm) {GSM8K};
+\node[plainbox, below=0.3cm of gsm] (he) {HumanEval};
+
+% 正常流程
+\draw[arr] (train) -- node[above, font=\scriptsize\color{textmuted}] {\text{训练}} (model);
+\draw[arr] (model) -- node[above, font=\scriptsize\color{textmuted}] {\text{评测}} (eval);
+
+% 数据泄露路径
+\node[leakbox, below=2.5cm of model] (leak) {\text{数据泄露!}};
+\draw[darr] (mmlu.south) |- (leak.east);
+\draw[darr] (leak.west) -| (cc.south);
+
+% 问号标注
+\node[font=\large\bfseries\color{redprimary}, above=0.1cm of leak] {?};
+\node[font=\scriptsize\color{redprimary}, below=0.2cm of leak, text width=4cm, align=center]
+    {\text{评测题出现在训练数据中}\\$\to$ \text{模型``背过答案''}};
+\end{tikzpicture}
+\caption{数据污染示意图。评测数据通过网络爬取等途径泄露到训练数据中，导致模型``背过答案''而非真正学会能力。}
+\label{fig:ch13-contamination}
+\end{figure}
+
+\subsection{Detection Methods / \cn{检测方法}}
+
+\begin{enumerate}
+    \item \textbf{Min-K\% Prob}（Shi et al., 2023）：检查模型对 benchmark 问题中\textbf{最不可能}的 $K\%$ token 的概率——如果概率异常高，说明模型可能见过这些数据。
+    \item \textbf{Canary strings}：在 benchmark 中埋入独特的、从未在互联网上出现过的字符串。如果模型能完整复述这些字符串，则确认存在污染。
+    \item \textbf{\text{新发布的对照 benchmark}}：使用发布时间晚于模型训练数据截止日期的 benchmark（如 GPQA, 2023 年发布），此类数据不可能被早期模型的训练数据包含。
+\end{enumerate}
+
+\begin{example}{Min-K\% Prob 检测}{ch13:ex:mink}
+对于 MMLU 中的一道题``What is the powerhouse of the cell?''，选取模型预测概率最低的 $K=20\%$ 的 token。如果在``干净''的文本上，这些 token 的平均 $\log$ 概率为 $-8.5$，而在疑似污染文本上为 $-3.2$，则差异（$-3.2 - (-8.5) = 5.3$）显著偏高，表明模型很可能在训练中见过这道题。
+\end{example}
+
+\subsection{Benchmark Gaming / \cn{刷榜}}
+
+\textbf{\text{刷榜}}是指通过各种手段提高 benchmark 分数，而不真正提升模型能力：
+
+\begin{itemize}
+    \item \textbf{Prompt engineering}：针对特定 benchmark 优化提示模板，使分数虚高但不反映通用能力
+    \item \textbf{\text{选择性报告}}：只报告分数最高的 benchmark，隐藏表现不好的
+    \item \textbf{\text{测试集过拟合}}：在开发过程中反复在测试集上调参，导致间接``记忆''测试数据
+    \item \textbf{\text{针对性训练}}：在训练数据中加入与 benchmark 风格高度相似的数据
+\end{itemize}
+
+\begin{warningbox}[如何识别刷榜]
+阅读模型评测报告时，注意以下信号：
+\begin{enumerate}
+    \item \text{只报告少数 benchmark，而不是全面评测}
+    \item \text{在热门 benchmark 上大幅领先，但在冷门或新 benchmark 上表现平庸}
+    \item \text{不公开训练数据的具体来源和去重策略}
+    \item \text{使用非标准的评估 prompt 或评分方式}
+\end{enumerate}
+\end{warningbox}
+
+\subsection{Benchmark Saturation / \cn{基准饱和}}
+\label{sec:ch13-saturation}
+
+\begin{definition}{Benchmark Saturation / 基准饱和}{ch13:def:saturation}
+\vocabterm{Benchmark saturation}{基准饱和}是指模型在某个 benchmark 上的分数接近满分（通常 $>95\%$），使得该 benchmark 失去区分能力。
+\end{definition}
+
+典型案例：
+\begin{itemize}
+    \item \textbf{HellaSwag}：2019 年发布时最强模型约 75\%，到 2024 年主流模型均超过 95\%
+    \item \textbf{GSM8K}：2021 年发布时最强模型约 55\%，到 2024 年多个模型超过 90\%
+\end{itemize}
+
+基准饱和迫使社区不断开发更难的 benchmark。这形成了一个``\textbf{\text{军备竞赛}}''：
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{\text{年份}} & \textbf{Benchmark} & \textbf{\text{设计目标}} \\
+\midrule
+2019 & HellaSwag & \text{常识推理（已饱和）} \\
+2021 & MMLU & \text{广泛知识（接近饱和）} \\
+2021 & GSM8K & \text{数学推理（接近饱和）} \\
+2023 & GPQA & \text{博士级科学（防污染）} \\
+2024 & SWE-Bench & \text{真实工程（未饱和）} \\
+2024 & MMLU-Pro & MMLU \text{升级版（更难）} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keypoint}
+评估的根本困难在于 Goodhart's Law（古德哈特定律）：``\text{当一个指标成为目标时，它就不再是好的指标}。''每当一个 benchmark 变得重要，就有强烈的动机去``优化''它（无论通过污染、prompt engineering 还是针对性训练），最终使其失去衡量能力。
+\end{keypoint}
+
+\subsection{Compute-Matched Evaluation / \cn{计算匹配评估}}
+
+随着 OpenAI o1、DeepSeek R1 等``\text{推理模型}''的出现，评估面临新的公平性问题。这些模型在推理时使用大量额外计算（生成数千 token 的思维链），直接比较准确率是不公平的。
+
+\begin{definition}{Compute-Matched Evaluation / 计算匹配评估}{ch13:def:compute-matched}
+\vocabterm{Compute-matched evaluation}{计算匹配评估}要求在比较模型时，\textbf{同时报告推理计算量}（FLOPs 或 token 数）。
+\begin{itemize}
+    \item \text{横轴}：\text{推理 FLOPs（对数尺度）}
+    \item \text{纵轴}：\text{准确率}
+\end{itemize}
+不同模型的 \textbf{test-time scaling curve} 的\textbf{斜率}才是真正的``能力''指标。
+\end{definition}
+
+\begin{example}{Test-Time Scaling 比较}{ch13:ex:scaling}
+模型 A（标准模型）：使用 $1\times$ FLOPs，准确率 70\%。\\
+模型 B（推理模型）：使用 $100\times$ FLOPs，准确率 85\%。
+
+直接比较：B 优于 A。但如果给 A 同样的 $100\times$ 计算预算（如 Self-Consistency@100），A 可能达到 80\%。此时 B 的真正优势只有 5 个百分点，远小于简单比较的 15 个百分点。
+\end{example}
+
+% ── TikZ 图 6：评估挑战总结图 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    challenge/.style={rectangle, rounded corners=6pt, draw=redprimary, fill=bgaccent,
+                      minimum width=3.5cm, minimum height=1cm,
+                      font=\small\bfseries, text=redprimary, align=center},
+    desc/.style={rectangle, rounded corners=3pt, fill=bgcard, draw=borderwarm,
+                 text width=3cm, font=\scriptsize, text=textbody, align=center,
+                 inner sep=4pt},
+    centerbox/.style={circle, draw=redprimary, fill=redprimary,
+                      minimum size=2cm, font=\normalsize\bfseries,
+                      text=white, align=center},
+    arr/.style={-{Stealth[length=5pt]}, thick, color=redprimary}
+]
+
+% 中心
+\node[centerbox] (center) {\text{评估}\\\text{挑战}};
+
+% 四个挑战
+\node[challenge, above=1.5cm of center] (contam) {\text{数据污染}};
+\node[desc, above=0.2cm of contam] {\text{训练数据包含评测题}\\$\to$ \text{虚假高分}};
+
+\node[challenge, right=2.5cm of center] (gaming) {\text{刷榜}};
+\node[desc, right=0.2cm of gaming] {\text{针对性优化 prompt}\\$\to$ \text{分数不反映能力}};
+
+\node[challenge, below=1.5cm of center] (sat) {\text{基准饱和}};
+\node[desc, below=0.2cm of sat] {\text{分数逼近满分}\\$\to$ \text{失去区分力}};
+
+\node[challenge, left=2.5cm of center] (compute) {\text{计算公平}};
+\node[desc, left=0.2cm of compute] {\text{推理模型用更多计算}\\$\to$ \text{比较不公平}};
+
+% 连线
+\draw[arr] (center) -- (contam);
+\draw[arr] (center) -- (gaming);
+\draw[arr] (center) -- (sat);
+\draw[arr] (center) -- (compute);
+\end{tikzpicture}
+\caption{LLM 评估面临的四大挑战。这些挑战相互关联：数据污染导致虚假高分，进而加速基准饱和；刷榜和计算不匹配使得排名解读更加复杂。}
+\label{fig:ch13-challenges}
+\end{figure}
+
+
+% ============================================================
+\section{Chapter Summary / \cn{本章小结}}
+\label{sec:ch13-summary}
+% ============================================================
+
+\begin{keypoint}
+本章核心要点：
+\begin{enumerate}
+    \item \textbf{PPL / BPB}：最基础的评估指标，衡量 next-token 预测质量。PPL 不可跨分词器比较，BPB 可以。两者都不能衡量推理能力。
+    \item \textbf{Benchmark}：多选题类（MMLU, ARC, HellaSwag）测知识广度；生成类（GSM8K, MATH, HumanEval）测推理和编码；开放类（AlpacaEval, MT-Bench）测指令跟随。
+    \item \textbf{\text{评估方法}}：zero-shot $\to$ few-shot $\to$ CoT $\to$ Self-Consistency $\to$ Best-of-N，精度递增、计算开销也递增。
+    \item \textbf{LLM-as-Judge}：用强模型评分解决开放式任务的评估问题，但引入长度、位置、自夸三大偏见。
+    \item \textbf{\text{人类评估}}：Arena ELO 是最贴近真实偏好的评估方式，但成本高昂且不可复现。
+    \item \textbf{\text{评估挑战}}：数据污染、刷榜、基准饱和、计算公平性是当前评估体系面临的核心问题。
+\end{enumerate}
+\end{keypoint}
+
+\begin{exercise}{Evaluation Design / 评估设计}{ch13:exer:eval-design}
+假设你训练了一个新的 7B 参数语言模型，需要全面评估其能力。
+\begin{enumerate}
+    \item \text{设计一个评估方案，列出你会使用的 5 个 benchmark 及每个的评估方法（zero-shot/few-shot/CoT）。}
+    \item \text{解释为什么不能只用 PPL 来评估这个模型。}
+    \item \text{如果你的模型在 MMLU 上得分异常高（超过同规模模型 15 个百分点），你会如何验证这不是数据污染？}
+    \item \text{你会如何公平地将你的模型与一个使用 CoT 长推理的推理模型进行比较？}
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{1.} \text{评估方案}：
+\begin{itemize}
+    \item MMLU (5-shot, log-likelihood)：\text{知识广度}
+    \item GSM8K (8-shot, CoT)：\text{数学推理}
+    \item HumanEval (0-shot, pass@1)：\text{代码生成}
+    \item HellaSwag (0-shot, log-likelihood)：\text{常识推理}
+    \item GPQA (0-shot)：\text{防污染的高难度知识}
+\end{itemize}
+
+\textbf{2.} PPL 只衡量 next-token 预测，不能评估模型的推理能力、指令跟随能力或代码生成能力。一个 PPL 很低的模型可能只是很好地记忆了训练数据，在实际应用中表现平庸。
+
+\textbf{3.} \text{验证步骤}：
+\begin{itemize}
+    \item \text{使用 Min-K\% Prob 检测模型是否``见过''MMLU 题目}
+    \item \text{在 GPQA（2023 年后发布）上测试，看分数是否也异常高}
+    \item \text{检查训练数据去重策略和来源，确认是否包含 MMLU 相关网页}
+\end{itemize}
+
+\textbf{4.} \text{使用 compute-matched 评估：绘制 test-time scaling curve（推理 FLOPs vs 准确率），在相同计算预算下比较模型。可以给 7B 模型分配 Self-Consistency@}$N$ \text{的预算来匹配推理模型的计算量。}
+\end{solution}
+
+\begin{exercise}{PPL vs BPB Calculation / PPL 与 BPB 计算}{ch13:exer:ppl-bpb}
+一段 500 字节的中文文本，用两种分词器编码后的 PPL 分别为：
+\begin{itemize}
+    \item \text{分词器 A（词表 32K）：编码为 200 tokens，PPL} $= 12$
+    \item \text{分词器 B（词表 64K）：编码为 120 tokens，PPL} $= 20$
+\end{itemize}
+\begin{enumerate}
+    \item \text{分别计算两个模型的 BPB。}
+    \item \text{哪个模型实际上是更好的``压缩器''？}
+    \item \text{解释为什么 PPL 给出了误导性的结论。}
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{1.}
+\[
+\text{BPB}_A = \frac{\log_2 12 \times 200}{500} = \frac{3.585 \times 200}{500} = 1.434
+\]
+\[
+\text{BPB}_B = \frac{\log_2 20 \times 120}{500} = \frac{4.322 \times 120}{500} = 1.037
+\]
+
+\textbf{2.} \text{模型 B 的 BPB 更低}（$1.037 < 1.434$），\text{因此模型 B 是更好的压缩器，尽管其 PPL 更高。}
+
+\textbf{3.} PPL \text{的误导来自分词粒度差异。分词器 B 的平均 token 长度约} $500/120 \approx 4.17$ \text{字节}，\text{远大于分词器 A 的} $500/200 = 2.5$ \text{字节。B 的每个 token 承载更多信息，因此 PPL 自然更高。但 BPB 归一化到字节层面后，B 的压缩效率更高。}
+\end{solution}
+
+\begin{exercise}{LLM Judge Bias Analysis / 模型裁判偏见分析}{ch13:exer:judge-bias}
+你使用 GPT-4 作为裁判，对比模型 X 和模型 Y 的回答质量。在 100 道题上：
+\begin{itemize}
+    \item \text{X 先出现时，X 胜 62 次}
+    \item \text{Y 先出现时，X 胜 45 次}
+\end{itemize}
+\begin{enumerate}
+    \item \text{计算位置校正后的 X 胜率。}
+    \item \text{如果模型 X 的平均回答长度是 Y 的 1.8 倍，这对结果有什么影响？}
+    \item \text{提出至少两种方法来提高评估的可靠性。}
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\textbf{1.} \text{位置校正胜率} $= \frac{62 + 45}{2 \times 100} = \frac{107}{200} = 53.5\%$。\text{校正前，如果只看 X 先出现的情况，胜率为 62\%（高估）；只看 Y 先出现的情况，胜率为 45\%（低估）。取平均后为 53.5\%。}
+
+\textbf{2.} X \text{的回答更长可能触发 GPT-4 的长度偏见。即使位置校正后 X 胜率 53.5\%，其中一部分优势可能来自长度而非内容质量。需要进一步做 length-controlled 分析。}
+
+\textbf{3.} \text{两种改进方法}：
+\begin{itemize}
+    \item \text{使用 length-controlled win rate（回归分析控制长度变量）}
+    \item \text{使用多个不同的裁判模型（如 Claude, Gemini），取多数投票以缓解单一裁判的偏见}
+\end{itemize}
+\end{solution}

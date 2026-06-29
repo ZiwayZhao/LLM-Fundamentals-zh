@@ -1,0 +1,1038 @@
+\chapter{Training Data / \cn{训练数据}}
+\label{ch:training-data}
+
+% ── 本章要点 ──
+\begin{examtip}[本章知识要点]
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{节} & \textbf{内容} \\
+\midrule
+\S\ref{sec:ch10-sources} 数据来源 & Common Crawl, 书籍, 代码, 学术论文, 多语种数据 \\
+\S\ref{sec:ch10-extraction} 文本抽取 & HTML 抽取, PDF 抽取, Boilerplate 去除 \\
+\S\ref{sec:ch10-filtering} 质量过滤 & 规则过滤, 模型过滤, 安全过滤, 过滤漏斗 \\
+\S\ref{sec:ch10-dedup} 数据去重 & 精确去重, MinHash+LSH 近似去重, 语义去重 \\
+\S\ref{sec:ch10-mixture} 数据混合 & 配比策略, DoReMi 自动配比, 领域间迁移 \\
+\S\ref{sec:ch10-curriculum} 数据课程 & Curriculum Learning, Annealing, Cool-down \\
+\S\ref{sec:ch10-synthetic} 合成数据 & Phi 系列, Self-Instruct, Web-Rephrase, Model Collapse \\
+\S\ref{sec:ch10-impact} 数据对模型的影响 & Data-Constrained Scaling, 4 Epoch 规则 \\
+\bottomrule
+\end{tabularx}
+\end{examtip}
+
+% ── 词汇表 ──
+\begin{vocab}{Chapter Vocabulary / 本章词汇表}{ch10:vocab}
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{English} & \textbf{中文} & \textbf{首次出现} \\
+\midrule
+Common Crawl & 公共网页爬取 & \S\ref{sec:ch10-sources} \\
+data pipeline & 数据流水线 & \S\ref{sec:ch10-sources} \\
+boilerplate removal & 样板内容去除 & \S\ref{sec:ch10-extraction} \\
+quality filtering & 质量过滤 & \S\ref{sec:ch10-filtering} \\
+deduplication & 去重 & \S\ref{sec:ch10-dedup} \\
+MinHash & 最小哈希 & \S\ref{sec:ch10-dedup} \\
+Locality-Sensitive Hashing (LSH) & 局部敏感哈希 & \S\ref{sec:ch10-dedup} \\
+Jaccard similarity & Jaccard 相似度 & \S\ref{sec:ch10-dedup} \\
+data mixture & 数据配比 & \S\ref{sec:ch10-mixture} \\
+Group DRO & 组分布鲁棒优化 & \S\ref{sec:ch10-mixture} \\
+curriculum learning & 课程学习 & \S\ref{sec:ch10-curriculum} \\
+annealing / cool-down & 退火 / 冷却 & \S\ref{sec:ch10-curriculum} \\
+synthetic data & 合成数据 & \S\ref{sec:ch10-synthetic} \\
+model collapse & 模型坍缩 & \S\ref{sec:ch10-synthetic} \\
+data-constrained scaling & 数据受限缩放 & \S\ref{sec:ch10-impact} \\
+\bottomrule
+\end{tabularx}
+\end{vocab}
+
+
+% ============================================================
+\section{Data Sources / \cn{数据来源}}
+\label{sec:ch10-sources}
+% ============================================================
+
+\begin{definition}{Training Data Pipeline / 训练数据流水线}{ch10:def:pipeline}
+\vocabterm{Training data pipeline}{训练数据流水线}是指从原始数据源到最终可用于模型训练的高质量 token 序列的完整处理流程。一个典型的预训练数据流水线包含四个核心阶段：\textbf{抓取} $\to$ \textbf{文本抽取} $\to$ \textbf{质量过滤} $\to$ \textbf{去重}。
+\end{definition}
+
+\begin{remark}
+训练数据不是从天上掉下来的。LLM 的预训练数据流水线本身就是一门独立的工程。数据质量直接决定模型质量——再好的架构和优化方法，如果喂进去的是垃圾数据，出来的也是垃圾模型（``garbage in, garbage out''）。
+\end{remark}
+
+LLM 预训练需要的数据规模达到万亿（$10^{12}$）级别的 token。这些数据来自多种来源，每种来源有不同的特点和价值。
+
+% ── TikZ 图 1：数据来源全景 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    source/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1!15, minimum width=3.2cm, minimum height=1.1cm, font=\small\bfseries, text=textmain, align=center},
+    source/.default=defblue,
+    arrow/.style={-Stealth, thick, draw=textmuted!60},
+    pct/.style={font=\footnotesize, color=textmuted},
+    central/.style={ellipse, draw=redprimary, fill=bgaccent, minimum width=3cm, minimum height=1.5cm, font=\bfseries\normalsize, text=redprimary}
+]
+
+% Central node
+\node[central] (center) at (0,0) {预训练语料};
+
+% Source nodes
+\node[source=defblue] (web) at (-4.5, 2.5) {网页文本\\(Web Text)};
+\node[source=thmgreen] (code) at (0, 3.5) {代码\\(Code)};
+\node[source=exorange] (books) at (4.5, 2.5) {书籍\\(Books)};
+\node[source=vocabpurple] (academic) at (-4.5, -2.5) {学术论文\\(Academic)};
+\node[source=accentgold] (math) at (0, -3.5) {数学/STEM\\(Math/STEM)};
+\node[source=redprimary] (multi) at (4.5, -2.5) {多语种\\(Multilingual)};
+
+% Arrows
+\draw[arrow] (web.south east) -- (center.north west);
+\draw[arrow] (code.south) -- (center.north);
+\draw[arrow] (books.south west) -- (center.north east);
+\draw[arrow] (academic.north east) -- (center.south west);
+\draw[arrow] (math.north) -- (center.south);
+\draw[arrow] (multi.north west) -- (center.south east);
+
+% Percentage labels
+\node[pct, above right=2pt] at ($(web.south east)!0.5!(center.north west)$) {40--60\%};
+\node[pct, right=2pt] at ($(code.south)!0.5!(center.north)$) {8--22\%};
+\node[pct, above left=2pt] at ($(books.south west)!0.5!(center.north east)$) {8--20\%};
+\node[pct, below right=2pt] at ($(academic.north east)!0.5!(center.south west)$) {3--10\%};
+\node[pct, left=2pt] at ($(math.north)!0.5!(center.south)$) {2--12\%};
+\node[pct, below left=2pt] at ($(multi.north west)!0.5!(center.south east)$) {1--16\%};
+
+% Specific datasets
+\node[font=\scriptsize, color=textmuted, below=1pt of web] {Common Crawl, C4, FineWeb};
+\node[font=\scriptsize, color=textmuted, below=1pt of code] {GitHub, StackOverflow};
+\node[font=\scriptsize, color=textmuted, below=1pt of books] {Gutenberg, Books3};
+\node[font=\scriptsize, color=textmuted, above=1pt of academic] {arXiv, PubMed, S2ORC};
+\node[font=\scriptsize, color=textmuted, above=1pt of math] {MATH, GSM8K};
+\node[font=\scriptsize, color=textmuted, above=1pt of multi] {CC-100, mC4, OPUS};
+
+\end{tikzpicture}
+\caption{LLM 预训练数据的主要来源及其在总 token 中的典型占比范围。各模型的实际配比差异显著。}
+\label{fig:ch10:data-sources}
+\end{figure}
+
+\subsection{网页数据 / Web Text}
+
+\vocabterm{Common Crawl}{公共网页爬取}是目前最重要的开放网页数据来源。它是一个非营利组织维护的大规模网页爬取项目，每月爬取数十亿个网页，累计存储量达 PB 级别。
+
+然而，原始 Common Crawl 的质量极差。大量内容是广告、导航栏、Cookie 通知、SEO 垃圾、重复页面等。经过严格过滤后，通常只有原始数据量的\textbf{百分之几}能用于训练。
+
+\begin{keypoint}
+典型网页数据流水线的过滤比例：原始 Common Crawl $\sim$100T token $\xrightarrow{\text{抽取+过滤+去重}}$ 可用数据 $\sim$1--3T token。也就是说，\textbf{97--99\% 的原始网页数据被丢弃}。
+\end{keypoint}
+
+主要的网页数据集及其演进：
+\begin{itemize}
+    \item \textbf{C4}（Colossal Clean Crawled Corpus）：Google 发布，从 Common Crawl 中提取的约 750GB 英文文本。过滤规则包括去除脏话、去除短句、保留英文等。
+    \item \textbf{The Pile}（EleutherAI, 2020）：由 22 个子集组成的 825B token 数据集。其中网页部分（Pile-CC）约占 44\%，另外包括 Wikipedia, arXiv, GitHub 等。
+    \item \textbf{RefinedWeb}（UAE, 2023）：对 Common Crawl 进行更严格的过滤和去重，证明仅用网页数据（不加特殊数据源）也能训出竞争力强的模型。
+    \item \textbf{FineWeb}（HuggingFace, 2024）：15T token，当前最大的公开高质量英文网页数据集，采用多级过滤流水线。
+    \item \textbf{Dolma}（AI2, 2024）：OLMo 项目的开源数据集，3T token，完全可复现的数据处理流程。
+\end{itemize}
+
+\subsection{代码数据 / Code}
+
+代码数据主要来自 GitHub 公开仓库和 StackOverflow 等问答网站。代码数据对 LLM 的价值远不止于代码生成能力：
+
+\begin{itemize}
+    \item 代码的\textbf{结构性}（函数定义、条件分支、循环）提供了天然的逻辑推理训练信号
+    \item 代码注释和文档字符串将自然语言与形式化结构关联起来
+    \item 近年研究表明，\textbf{增加代码比例可以显著提升模型的数学和推理能力}
+\end{itemize}
+
+\subsection{书籍与学术论文}
+
+\begin{itemize}
+    \item \textbf{Project Gutenberg}：约 7 万本公版（public domain）书籍，文学经典为主
+    \item \textbf{Books3}：大规模书籍数据集，但存在版权争议，部分模型已停止使用
+    \item \textbf{arXiv}：科学论文预印本，LaTeX 源码格式，包含大量数学公式
+    \item \textbf{PubMed / PubMed Central}：生物医学文献
+    \item \textbf{S2ORC}（Semantic Scholar）：8100 万篇学术论文的全文和元数据
+\end{itemize}
+
+\begin{warningbox}[版权与合规]
+训练数据的版权问题是一个活跃的法律灰色地带。使用 Books3 等版权材料训练模型引发了多起诉讼。目前业界趋势是转向\textbf{明确授权或公版数据}：FineWeb、Dolma 等开源数据集在合规性上做了更多努力。Fair use 的界限仍在讨论中。
+\end{warningbox}
+
+\subsection{数据量级的历史演进}
+
+% ── TikZ 图 2：数据量级时间线 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    milestone/.style={circle, draw=redprimary, fill=bgaccent, minimum size=10pt, inner sep=0pt},
+    label above/.style={font=\small\bfseries, color=textmain, above=12pt, align=center},
+    label below/.style={font=\scriptsize, color=textmuted, below=8pt, align=center},
+    timeline/.style={very thick, draw=defblue!60}
+]
+
+% Timeline
+\draw[timeline] (-0.5, 0) -- (14, 0);
+
+% Milestones
+\node[milestone] (m1) at (0, 0) {};
+\node[milestone] (m2) at (2.5, 0) {};
+\node[milestone] (m3) at (5, 0) {};
+\node[milestone] (m4) at (7.5, 0) {};
+\node[milestone] (m5) at (10, 0) {};
+\node[milestone] (m6) at (12.5, 0) {};
+
+% Labels above: model name + tokens
+\node[label above] at (m1) {GPT-2\\0.04T};
+\node[label above] at (m2) {GPT-3\\0.3T};
+\node[label above] at (m3) {Chinchilla\\1.4T};
+\node[label above] at (m4) {Llama 2\\2T};
+\node[label above] at (m5) {Llama 3\\15T};
+\node[label above] at (m6) {Llama 4\\$\sim$30T+};
+
+% Labels below: year
+\node[label below] at (m1) {2019};
+\node[label below] at (m2) {2020};
+\node[label below] at (m3) {2022};
+\node[label below] at (m4) {2023};
+\node[label below] at (m5) {2024};
+\node[label below] at (m6) {2025};
+
+% Growth indicator
+\draw[decorate, decoration={brace, amplitude=5pt, mirror}, thick, draw=redprimary]
+    (0, -1.2) -- (12.5, -1.2) node[midway, below=8pt, font=\small\color{redprimary}] {6 年增长 $\sim$750$\times$};
+
+\end{tikzpicture}
+\caption{LLM 预训练数据量级的历史演进。从 GPT-2 的 40B token 到 Llama 3 的 15T token，6 年间数据量增长了约 750 倍。}
+\label{fig:ch10:data-timeline}
+\end{figure}
+
+
+% ============================================================
+\section{Text Extraction / \cn{文本抽取}}
+\label{sec:ch10-extraction}
+% ============================================================
+
+从原始数据源到可训练文本的第一步是\vocabterm{text extraction}{文本抽取}——从 HTML、PDF 等格式中提取干净的纯文本。
+
+\subsection{从 HTML 抽取}
+
+网页的 HTML 源码中大量内容是\vocabterm{boilerplate}{样板内容}——导航栏、页脚、广告、Cookie 通知、侧边栏等。目标是只保留正文内容。
+
+常用工具：
+\begin{itemize}
+    \item \textbf{Trafilatura}：基于规则和启发式的高质量 HTML 正文提取器，是目前工业界最常用的工具之一
+    \item \textbf{Resiliparse}：高性能 C++ 实现的 HTML 解析和正文提取库
+    \item \textbf{jusText}：基于段落分类的 boilerplate 去除工具
+\end{itemize}
+
+近期的一个趋势是在抽取时保留 \textbf{Markdown 结构}——标题层级、列表、表格等，而不仅仅是纯文本。保留结构信息有助于模型学习文档的组织方式。
+
+\subsection{从 PDF 抽取}
+
+学术论文和书籍通常以 PDF 格式存在。从 PDF 中提取高质量文本比 HTML 困难得多，因为 PDF 本质上是一种\textbf{页面描述语言}——它记录的是字符在页面上的位置，而非语义结构。
+
+主要挑战：
+\begin{itemize}
+    \item \textbf{双栏排版}：需要正确识别阅读顺序
+    \item \textbf{数学公式}：需要转换为 LaTeX 等可训练格式
+    \item \textbf{表格和图表}：结构化信息的提取
+    \item \textbf{扫描 PDF}：需要 OCR 识别
+\end{itemize}
+
+常用工具包括 GROBID（面向学术论文）、Nougat（基于视觉 Transformer 的端到端 PDF 理解）和 Marker。
+
+
+% ============================================================
+\section{Quality Filtering / \cn{质量过滤}}
+\label{sec:ch10-filtering}
+% ============================================================
+
+即使经过文本抽取，数据中仍然充斥着低质量内容。\vocabterm{Quality filtering}{质量过滤}是数据流水线中最关键的环节——它直接决定了模型看到的数据分布。
+
+\subsection{基于规则的过滤 / Rule-based Filtering}
+
+\begin{definition}{Heuristic Quality Rules / 启发式质量规则}{ch10:def:heuristic}
+启发式质量规则是基于文本统计特征的简单判别条件，用于快速过滤明显低质量的文档。典型规则包括：
+\begin{itemize}
+    \item \textbf{长度过滤}：去除过短（$<$50 词）或过长的文档
+    \item \textbf{字符分布}：去除特殊字符比例过高的文档
+    \item \textbf{重复率}：去除内部重复比例过高的文档（如 SEO 垃圾页面）
+    \item \textbf{语言检测}：使用 fastText 语言分类器保留目标语言
+\end{itemize}
+\end{definition}
+
+最有影响力的规则集来自 DeepMind 的 \textbf{Gopher 规则}（Rae et al., 2021），也被称为 MassiveWeb heuristics。具体包括：
+\begin{itemize}
+    \item 文档平均词长在 3--10 个字符之间
+    \item 文档中 \texttt{\#} 符号占比 $<0.1$
+    \item 文档中省略号出现次数 $<3$
+    \item 行末标点比例 $>0.1$（过滤非自然文本）
+    \item 文档中最频繁的 2-gram 占比 $<0.2$（过滤高度重复文本）
+    \item 文档中最频繁的 3-gram 占比 $<0.18$
+    \item ``the''、``be''、``to'' 等停用词至少出现 2 次（过滤非英文或乱码）
+\end{itemize}
+
+\subsection{基于模型的过滤 / Model-based Filtering}
+
+规则过滤只能捕获表面特征。更精细的质量判断需要\textbf{训练分类器}来区分``高质量''和``低质量''文本。
+
+\begin{itemize}
+    \item \textbf{fastText 分类器}：训练一个二分类器，正样本来自 Wikipedia 和高质量书籍，负样本来自随机网页。分类置信度高于阈值的文档被保留。C4 数据集最早使用了这种方法。
+    \item \textbf{DSIR}（Data Selection via Importance Resampling）：使用重要性采样，根据目标分布（如 Wikipedia）对数据进行重新加权，无需训练分类器。
+    \item \textbf{Perplexity 过滤}：用小型语言模型（如 KenLM 或小型 GPT）计算每个文档的困惑度。困惑度过高的文档（模型认为不太像自然文本）被过滤。
+\end{itemize}
+
+\begin{warningbox}[过滤偏见]
+基于模型的质量过滤存在系统性偏见。以 Wikipedia 作为``高质量''标准意味着非百科全书风格的文本（如口语化写作、方言、小众话题）可能被不公平地过滤掉。这会导致模型的知识分布偏向主流、正式、英文中心的内容。
+\end{warningbox}
+
+\subsection{安全与毒性过滤 / Safety Filtering}
+
+除了质量过滤，还需要去除有害内容：
+\begin{itemize}
+    \item \textbf{毒性分类器}：使用 Perspective API 或类似工具检测仇恨言论、暴力、色情等有害内容
+    \item \textbf{PII 脱敏}：检测并移除个人可识别信息（电话、邮箱、身份证号等）
+    \item \textbf{NSFW 过滤}：基于 URL 黑名单和内容分类器过滤成人内容
+\end{itemize}
+
+% ── TikZ 图 3：质量过滤漏斗 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    arrow/.style={-Stealth, thick, draw=textmuted},
+    pct/.style={font=\small\bfseries, color=redprimary},
+    desc/.style={font=\scriptsize, color=textmuted, align=left}
+]
+
+% Funnel levels (top to bottom)
+\node[rectangle, rounded corners=3pt, draw=defblue, fill=lightblue, minimum width=11cm, minimum height=0.9cm, font=\small\bfseries] (l1) at (0, 0) {原始 Common Crawl \quad $\sim$100T tokens};
+
+\node[rectangle, rounded corners=3pt, draw=defblue, fill=lightblue, minimum width=9cm, minimum height=0.9cm, font=\small\bfseries] (l2) at (0, -1.5) {语言过滤 + 文本抽取 \quad $\sim$30T tokens};
+
+\node[rectangle, rounded corners=3pt, draw=thmgreen, fill=lightgreen, minimum width=7cm, minimum height=0.9cm, font=\small\bfseries] (l3) at (0, -3.0) {Gopher 启发式规则 \quad $\sim$10T tokens};
+
+\node[rectangle, rounded corners=3pt, draw=exorange, fill=lightyellow, minimum width=5.2cm, minimum height=0.9cm, font=\small\bfseries] (l4) at (0, -4.5) {模型质量过滤 \quad $\sim$5T tokens};
+
+\node[rectangle, rounded corners=3pt, draw=vocabpurple, fill=lightpurple, minimum width=3.8cm, minimum height=0.9cm, font=\small\bfseries] (l5) at (0, -6.0) {去重 \quad $\sim$3T tokens};
+
+\node[rectangle, rounded corners=3pt, draw=redprimary, fill=bgaccent, minimum width=2.6cm, minimum height=0.9cm, font=\small\bfseries] (l6) at (0, -7.5) {安全过滤 \quad $\sim$2T};
+
+% Arrows
+\draw[arrow] (l1.south) -- (l2.north);
+\draw[arrow] (l2.south) -- (l3.north);
+\draw[arrow] (l3.south) -- (l4.north);
+\draw[arrow] (l4.south) -- (l5.north);
+\draw[arrow] (l5.south) -- (l6.north);
+
+% Percentage annotations on the right
+\node[pct] at (6, -0.75) {$-$70\%};
+\node[pct] at (5, -2.25) {$-$67\%};
+\node[pct] at (4.2, -3.75) {$-$50\%};
+\node[pct] at (3.5, -5.25) {$-$40\%};
+\node[pct] at (2.8, -6.75) {$-$33\%};
+
+% Descriptions on the left
+\node[desc, anchor=east] at (-5.8, -0.75) {去除非目标语言文档\\去除 HTML 样板内容};
+\node[desc, anchor=east] at (-4.8, -2.25) {长度、字符分布\\重复率等统计检查};
+\node[desc, anchor=east] at (-3.8, -3.75) {fastText 分类器\\Perplexity 过滤};
+\node[desc, anchor=east] at (-3.2, -5.25) {MinHash + LSH\\精确哈希去重};
+\node[desc, anchor=east] at (-2.5, -6.75) {毒性检测\\PII 脱敏};
+
+% Final label
+\node[font=\footnotesize\color{redprimary}, below=6pt of l6] {最终保留率 $\approx$ 2\%};
+
+\end{tikzpicture}
+\caption{网页数据质量过滤的``漏斗''示意图。从 $\sim$100T 原始 token 到最终 $\sim$2T 可用 token，每一级过滤都丢弃大量低质量数据。具体数字因数据集和过滤策略而异，此处为近似量级。}
+\label{fig:ch10:filter-funnel}
+\end{figure}
+
+
+% ============================================================
+\section{Deduplication / \cn{数据去重}}
+\label{sec:ch10-dedup}
+% ============================================================
+
+训练数据中的重复内容有两个来源：(1) 网络爬虫天然会多次抓到同一个页面；(2) 同一段文本可能出现在多个不同的网站上。\vocabterm{Deduplication}{去重}是提高数据有效利用率的关键步骤。
+
+\begin{definition}{Deduplication / 去重}{ch10:def:dedup}
+数据去重是指识别并去除训练数据中的重复或近似重复文档/段落的过程。去重可以在不同粒度（文档级、段落级、$n$-gram 级）上进行，使用精确匹配或近似匹配方法。
+\end{definition}
+
+\subsection{精确去重 / Exact Deduplication}
+
+精确去重是最简单直接的方法：对每个文档计算哈希值（如 SHA-256），完全相同的文档只保留一份。
+
+\begin{itemize}
+    \item \textbf{文档级哈希}：对整个文档内容计算 SHA-256 哈希。速度极快，但只能去除\textbf{完全相同}的文档。
+    \item \textbf{URL 去重}：相同 URL 只保留最新版本。简单高效，但无法处理跨站重复（同一篇文章被多个网站转载）。
+    \item \textbf{$n$-gram 级 Bloom Filter}：使用 Bloom filter 检测重复的 $n$-gram 序列。Bloom filter 是一种空间高效的概率数据结构，允许假阳性但不允许假阴性。
+\end{itemize}
+
+\subsection{近似去重：MinHash + LSH}
+
+真实场景中，大部分重复不是完全相同的——可能有细微的格式差异、时间戳变化、或轻微的文字修改。这就需要\vocabterm{fuzzy deduplication}{近似去重}。
+
+\begin{definition}{MinHash + LSH / 最小哈希与局部敏感哈希}{ch10:def:minhash}
+\vocabterm{MinHash}{最小哈希}是一种估计两个集合 \vocabterm{Jaccard similarity}{Jaccard 相似度} 的技术。Jaccard 相似度定义为：
+\[
+J(A, B) = \frac{|A \cap B|}{|A \cup B|}
+\]
+其中 $A$, $B$ 是两个文档的 $n$-gram 集合。
+
+MinHash 的核心性质是：对于随机哈希函数 $h$，
+\[
+\Pr\bigl[\min_{a \in A} h(a) = \min_{b \in B} h(b)\bigr] = J(A, B)
+\]
+
+使用 $k$ 个独立的哈希函数，可以将每个文档压缩为一个 $k$ 维的\textbf{签名向量}，通过签名的一致率来估计 Jaccard 相似度。
+
+\vocabterm{Locality-Sensitive Hashing}{局部敏感哈希}（LSH）将 MinHash 签名分成 $b$ 个 band，每个 band 包含 $r$ 行。两个文档只要在任一 band 上签名完全匹配，就成为候选相似对。相似度阈值近似为：
+\[
+\text{threshold} \approx \left(\frac{1}{b}\right)^{1/r}
+\]
+\end{definition}
+
+% ── TikZ 图 4：去重方法对比 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    method/.style={rectangle, rounded corners=3pt, draw=#1, fill=#1!15, minimum width=3.2cm, minimum height=1.8cm, font=\small\bfseries, text=textmain, align=center},
+    method/.default=defblue,
+    attr/.style={font=\scriptsize, color=textbody, align=center},
+    vs/.style={font=\footnotesize\bfseries, color=redprimary},
+    scaleline/.style={-Stealth, thick, draw=textmuted!40}
+]
+
+% Methods
+\node[method=defblue] (exact) at (0, 0) {精确去重\\(Exact Hash)};
+\node[method=thmgreen] (minhash) at (5, 0) {MinHash + LSH\\(Fuzzy)};
+\node[method=exorange] (suffix) at (10, 0) {Suffix Array\\(Substring)};
+
+% Attributes below each
+\node[attr, below=8pt of exact] {速度：最快\\内存：低\\召回率：低\\(仅去完全重复)};
+
+\node[attr, below=8pt of minhash] {速度：中等\\内存：中\\召回率：高\\(工业标准)};
+
+\node[attr, below=8pt of suffix] {速度：最慢\\内存：高\\召回率：最高\\(最长公共子串)};
+
+% Horizontal scale
+\draw[scaleline] (-2, -3.5) -- (12, -3.5);
+\node[font=\scriptsize, color=textmuted] at (-2, -3.8) {低};
+\node[font=\scriptsize, color=textmuted] at (12, -3.8) {高};
+\node[font=\scriptsize\bfseries, color=defblue] at (5, -3.8) {精度与计算成本};
+
+% Dots on scale
+\fill[defblue] (0, -3.5) circle (4pt);
+\fill[thmgreen] (5, -3.5) circle (4pt);
+\fill[exorange] (10, -3.5) circle (4pt);
+
+\end{tikzpicture}
+\caption{三种主要去重方法的对比。工业实践中通常采用\textbf{多级组合}：先 URL 去重（最快），再 MinHash+LSH 段落级去重，最后可选地用 Suffix Array 做精细去重。}
+\label{fig:ch10:dedup-compare}
+\end{figure}
+
+\begin{example}{MinHash 近似去重}{ch10:ex:minhash}
+假设我们有两个文档，使用 3-gram（shingle）表示：
+\begin{itemize}
+    \item 文档 $A$ 的 3-gram 集合：$\{$``the cat sat'', ``cat sat on'', ``sat on the'', ``on the mat''$\}$
+    \item 文档 $B$ 的 3-gram 集合：$\{$``the cat sat'', ``cat sat on'', ``sat on a'', ``on a mat''$\}$
+\end{itemize}
+
+Jaccard 相似度：
+\[
+J(A,B) = \frac{|\{{\text{``the cat sat'', ``cat sat on''}}\}|}{|\{{\text{6 个不同 3-gram}}\}|} = \frac{2}{6} \approx 0.33
+\]
+
+这两个文档的 Jaccard 相似度为 $0.33 < 0.8$（常用阈值），因此\textbf{不会被判定为近似重复}。
+\end{example}
+
+\subsection{语义去重 / Semantic Deduplication}
+
+MinHash+LSH 基于表面文本的 $n$-gram 重叠，无法捕获语义层面的重复（如同一内容的不同措辞版本）。\textbf{SemDeDup}（Semantic Deduplication）使用文本嵌入进行语义级别的去重：
+
+\begin{enumerate}
+    \item 用预训练的嵌入模型（如 BERT 或 sentence-transformer）为每个文档生成向量表示
+    \item 对嵌入向量进行聚类
+    \item 在每个聚类内部，去除余弦相似度过高的文档对
+\end{enumerate}
+
+SemDeDup 能去除更多``隐性''重复，但计算成本显著高于 MinHash+LSH。
+
+\subsection{去重对训练效果的影响}
+
+Lee et al.\,(2022) 在 C4 数据集上的实验证明了去重的价值：
+\begin{itemize}
+    \item 去重前，C4 含约 \textbf{3.6\%} 的近似重复文档（MinHash, Jaccard $\geq 0.8$）
+    \item 去重后训练的模型在 13 个下游任务上\textbf{平均提升 1--2 个百分点}
+    \item \textbf{去重 + 减少 epoch} 的组合效果最佳：在去重后的干净数据上训练 1--2 epoch 即可达到未去重数据训练 4 epoch 的效果
+\end{itemize}
+
+\begin{keypoint}
+去重是提高数据有效利用率的``免费''手段——不需要获取新数据，只需要去掉已有数据中的冗余。去掉重复后每个 epoch 的训练价值更高。工业实践推荐多级去重流水线：URL 去重 $\to$ MinHash+LSH 段落级去重 $\to$ 可选的精细去重。
+\end{keypoint}
+
+
+% ============================================================
+\section{Data Mixture / \cn{数据混合比例}}
+\label{sec:ch10-mixture}
+% ============================================================
+
+预训练数据并非``越多越好''的均匀混合物——\vocabterm{data mixture}{数据配比}对模型最终的能力分布有\textbf{一阶}影响。直觉上，语言模型在哪类数据上看到更多 token，就会在哪类任务上表现更好；但真实情况更复杂：\textbf{领域之间存在正向迁移和负向干扰}。
+
+\begin{definition}{Data Mixture / 数据配比}{ch10:def:mixture}
+数据配比是指预训练语料中各领域（domain）数据的比例分配。设训练数据分为 $K$ 个领域，第 $k$ 个领域的权重为 $q_k$，则配比向量 $\mathbf{q} = (q_1, q_2, \dots, q_K)$ 满足 $\sum_{k=1}^K q_k = 1$。不同的配比向量会导致模型在不同任务上展现出截然不同的能力。
+\end{definition}
+
+\subsection{配比为什么是一阶变量}
+
+核心矛盾可以概括为：
+\[
+\text{某领域配比} \;\uparrow \quad\Longrightarrow\quad
+\underbrace{\text{该领域能力} \;\uparrow}_{\text{正效应}} \;+\;
+\underbrace{\text{其他领域容量被挤压}}_{\text{负效应}}
+\]
+因此``最优配比''取决于\textbf{你想要什么能力组合}——不存在普适答案。
+
+具体的领域间交互效应：
+\begin{itemize}
+    \item \textbf{代码比例} $\uparrow$ $\Rightarrow$ 逻辑推理、数学能力显著提升（代码的结构性是天然的思维链训练信号），但\textbf{闲聊/常识}质量可能下降
+    \item \textbf{多语种比例} $\uparrow$ $\Rightarrow$ 跨语言迁移增强，但英语基准会受到``容量竞争''（capacity competition）
+    \item \textbf{数学/科学} $\uparrow$ $\Rightarrow$ STEM 推理变强，文学与创意写作变弱
+    \item \textbf{Web 文本}占比过高 $\Rightarrow$ 模型容易产生幻觉和低质量输出
+\end{itemize}
+
+\subsection{典型模型的数据配方}
+
+下表汇总了若干代表性模型公开的预训练配比：
+
+\begin{center}
+\small
+\begin{tabular}{@{}l r r r r r r@{}}
+\toprule
+\textbf{模型} & \textbf{Web} & \textbf{代码} & \textbf{学术/书籍} & \textbf{数学} & \textbf{多语种} & \textbf{总 token} \\
+\midrule
+The Pile (2020)    & 44\% & 7\%  & 20\% & 1\%  & $<$1\%  & 825B \\
+Llama 2 (2023)     & 67\% & 8\%  & 13\% & 2.5\% & 9\%   & 2T   \\
+Llama 3 (2024)     & 50\% & 17\% & 10\% & 8\%  & 15\%  & 15T  \\
+OLMo 1 (2024)      & 63\% & 11\% & 18\% & 2\%  & 6\%   & 2.5T \\
+DeepSeek-V2 (2024) & 42\% & 22\% & 8\%  & 12\% & 16\%  & 8.1T \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+从表中可以读出几个明显趋势：
+\begin{enumerate}
+    \item \textbf{代码比例在逐年提高}：The Pile 7\% $\to$ Llama 3 17\% $\to$ DeepSeek-V2 22\%。业界共识是代码对推理的正向迁移远超预期。
+    \item \textbf{数学/STEM 单独列为高权重领域}：Llama 3 把数学从 2.5\% 提到 8\%，DeepSeek 更激进到 12\%。
+    \item \textbf{多语种比例两极分化}：The Pile 几乎纯英文；Llama 3 和 DeepSeek 都超 15\%。
+\end{enumerate}
+
+% ── TikZ 图 5：数据混合示意 ──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    bar/.style={minimum height=0.6cm, font=\scriptsize\bfseries, text=white, inner sep=2pt, anchor=west}
+]
+
+% Llama 2
+\node[font=\small\bfseries, color=textmain, anchor=east] at (-0.3, 0) {Llama 2};
+\fill[defblue] (0, -0.3) rectangle (6.7, 0.3);
+\fill[thmgreen] (6.7, -0.3) rectangle (7.5, 0.3);
+\fill[exorange] (7.5, -0.3) rectangle (8.8, 0.3);
+\fill[vocabpurple] (8.8, -0.3) rectangle (9.05, 0.3);
+\fill[redprimary!70] (9.05, -0.3) rectangle (9.95, 0.3);
+\node[font=\scriptsize, color=white] at (3.35, 0) {Web 67\%};
+\node[font=\scriptsize, color=white] at (7.1, 0) {8\%};
+\node[font=\scriptsize, color=white] at (8.15, 0) {13\%};
+
+% Llama 3
+\node[font=\small\bfseries, color=textmain, anchor=east] at (-0.3, -1.2) {Llama 3};
+\fill[defblue] (0, -1.5) rectangle (5.0, -0.9);
+\fill[thmgreen] (5.0, -1.5) rectangle (6.7, -0.9);
+\fill[exorange] (6.7, -1.5) rectangle (7.7, -0.9);
+\fill[vocabpurple] (7.7, -1.5) rectangle (8.5, -0.9);
+\fill[redprimary!70] (8.5, -1.5) rectangle (10.0, -0.9);
+\node[font=\scriptsize, color=white] at (2.5, -1.2) {Web 50\%};
+\node[font=\scriptsize, color=white] at (5.85, -1.2) {17\%};
+\node[font=\scriptsize, color=white] at (7.2, -1.2) {10\%};
+\node[font=\scriptsize, color=white] at (8.1, -1.2) {8\%};
+\node[font=\scriptsize, color=white] at (9.25, -1.2) {15\%};
+
+% DeepSeek-V2
+\node[font=\small\bfseries, color=textmain, anchor=east] at (-0.3, -2.4) {DeepSeek};
+\fill[defblue] (0, -2.7) rectangle (4.2, -2.1);
+\fill[thmgreen] (4.2, -2.7) rectangle (6.4, -2.1);
+\fill[exorange] (6.4, -2.7) rectangle (7.2, -2.1);
+\fill[vocabpurple] (7.2, -2.7) rectangle (8.4, -2.1);
+\fill[redprimary!70] (8.4, -2.7) rectangle (10.0, -2.1);
+\node[font=\scriptsize, color=white] at (2.1, -2.4) {Web 42\%};
+\node[font=\scriptsize, color=white] at (5.3, -2.4) {22\%};
+\node[font=\scriptsize, color=white] at (6.8, -2.4) {8\%};
+\node[font=\scriptsize, color=white] at (7.8, -2.4) {12\%};
+\node[font=\scriptsize, color=white] at (9.2, -2.4) {16\%};
+
+% Legend
+\node[font=\scriptsize, color=textmuted] at (5, -3.5) {%
+    \tikz\fill[defblue] (0,0) rectangle (0.3,0.2); Web \quad
+    \tikz\fill[thmgreen] (0,0) rectangle (0.3,0.2); \text{代码} \quad
+    \tikz\fill[exorange] (0,0) rectangle (0.3,0.2); \text{学术/书籍} \quad
+    \tikz\fill[vocabpurple] (0,0) rectangle (0.3,0.2); \text{数学} \quad
+    \tikz\fill[redprimary!70] (0,0) rectangle (0.3,0.2); \text{多语种}
+};
+
+\end{tikzpicture}
+\caption{三个代表性模型的预训练数据配比对比。注意代码和数学比例逐年提高，而 Web 文本比例逐年下降的趋势。}
+\label{fig:ch10:data-mix}
+\end{figure}
+
+\subsection{DoReMi：自动寻找最优配比}
+
+一个有 $K$ 个领域的配比有 $K-1$ 个自由度——人工调参不现实。\textbf{DoReMi}（Domain Reweighting with Minimax Optimization, Xie et al., 2023）提出用优化方法自动学到最优配比。
+
+\begin{definition}{Group DRO / 组分布鲁棒优化}{ch10:def:dro}
+\vocabterm{Group DRO}{组分布鲁棒优化}（Group Distributionally Robust Optimization）的目标不是最小化``平均 loss''，而是最小化``\textbf{最差领域的 loss}''。
+
+设训练数据分为 $K$ 个领域，第 $k$ 个领域的 loss 为 $\mathcal{L}_k(\theta)$，领域权重 $\mathbf{q} = (q_1, \dots, q_K) \in \Delta^{K-1}$（概率单纯形）。优化目标：
+\[
+\min_{\theta}\;\max_{\mathbf{q} \in \Delta^{K-1}}\; \sum_{k=1}^{K} q_k \,\mathcal{L}_k(\theta)
+\]
+\begin{itemize}
+    \item \textbf{内层} $\max$：对抗性地把权重往 loss 最大的领域倾斜——找最弱项
+    \item \textbf{外层} $\min$：更新模型参数来降低最弱领域的 loss
+\end{itemize}
+minimax 均衡 $\Rightarrow$ 模型在\textbf{所有领域}都不太差。
+\end{definition}
+
+\textbf{DoReMi 的两步流程}：
+
+直接在大模型上跑 Group DRO 太贵。DoReMi 的核心技巧是用\textbf{小模型当代理}（proxy）：
+
+\begin{enumerate}
+    \item \textbf{Step 1: Reference model 训练}。用默认均匀配比训练一个小型参考模型 $\theta_{\text{ref}}$（如 280M），提供各领域 loss 的基线。
+
+    \item \textbf{Step 2: Proxy model + DRO 求权重}。同样用小模型（proxy model $\theta_{\text{proxy}}$），但训练时在线运行 Group DRO。每步计算\textbf{excess loss}：
+    \[
+    \ell_k^{\text{excess}}(\theta_{\text{proxy}}) = \mathcal{L}_k(\theta_{\text{proxy}}) - \mathcal{L}_k(\theta_{\text{ref}})
+    \]
+    然后对领域权重做指数上升更新：
+    \begin{align}
+    \tilde{q}_k^{(t+1)} &\propto q_k^{(t)} \cdot \exp\!\bigl(\eta \cdot \ell_k^{\text{excess}}\bigr) \\
+    \mathbf{q}^{(t+1)} &= \text{normalize}\bigl(\tilde{\mathbf{q}}^{(t+1)}\bigr)
+    \end{align}
+    直觉：哪个领域的 excess loss 高（即 proxy 比 reference 差得多），就给它更多权重。训练结束后取 $\mathbf{q}^*$ 的运行平均作为最终配比。
+
+    \item \textbf{Step 3: 用 $\mathbf{q}^*$ 训练大模型}。把 proxy 学到的配比直接应用到大模型（如 8B）的训练中——\textbf{不需要在大模型上重跑 DRO}。
+\end{enumerate}
+
+\begin{remark}
+为什么使用 excess loss 而非 raw loss？如果只看 raw loss，某些领域天然困难（如数学），权重会永远偏向它们。减去 reference loss 后衡量的是``\textbf{可改进空间}''——只有模型还没学好的领域才会得到更多数据。
+\end{remark}
+
+\textbf{DoReMi 的效果}（Xie et al., 2023，在 The Pile 上实验）：
+
+\begin{center}
+\small
+\begin{tabular}{@{}l c c@{}}
+\toprule
+\textbf{配比策略} & \textbf{平均 perplexity} $\downarrow$ & \textbf{最差领域 ppl} $\downarrow$ \\
+\midrule
+The Pile 默认配比  & 10.7 & 23.1 \\
+均匀配比 (uniform)  & 11.2 & 19.8 \\
+DoReMi $\mathbf{q}^*$ & \textbf{10.1} & \textbf{17.6} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+DoReMi 同时降低了平均 perplexity \textbf{和}最差领域 perplexity——不牺牲平均来保最差。更重要的是，\textbf{proxy model 只有 280M}——小模型学到的最优配比可以迁移到 30$\times$ 大的模型。
+
+\begin{keypoint}
+DoReMi 的三个核心洞察：
+\begin{enumerate}
+    \item 把``选配比''变成 minimax 优化问题（Group DRO），避免人工调参
+    \item 小 proxy 学权重，大模型直接用——配比可跨规模迁移
+    \item Excess loss 设计使权重自动聚焦在``可改进''领域，避免被天然难领域绑架
+\end{enumerate}
+\end{keypoint}
+
+
+% ============================================================
+\section{Curriculum \& Annealing / \cn{数据课程与退火}}
+\label{sec:ch10-curriculum}
+% ============================================================
+
+\vocabterm{Curriculum learning}{课程学习}（Bengio et al., 2009）的经典思想是``先易后难''。在 LLM 预训练中，这个思想演化为一个更实际的策略：\textbf{前期用大量粗数据学通用表示，末期用小量精数据做``精加工''}——即\vocabterm{annealing}{退火}或\vocabterm{cool-down}{冷却}。
+
+\subsection{先粗后精的直觉}
+
+\begin{itemize}
+    \item \textbf{早期}：模型需要见到大量多样的文本来建立通用语言表示——此时数据质量要求不高，关键是\textbf{覆盖面}和 \textbf{token 数}。
+    \item \textbf{末期}：通用表示已经建好，此时用高质量数据做最后几步梯度更新，可以把模型的输出分布``拉向''精确、有帮助的方向——事半功倍。
+    \item 类比：画油画先铺底色（粗），再勾细节（精）。
+\end{itemize}
+
+\begin{warningbox}[经典 Curriculum 的局限]
+经典 curriculum learning（按难度从易到难排序）在 LLM 预训练中\textbf{效果不稳定}——原因是``难度''很难在自然语言文本上定义，且随机 shuffle 通常足够好。实践中生效的不是 easy-to-hard，而是\textbf{coarse-to-fine}（粗到精）。
+\end{warningbox}
+
+\subsection{Llama 3 的 Annealing}
+
+Llama 3 的预训练分两个阶段：
+
+\begin{enumerate}
+    \item \textbf{主训练阶段}（$\sim$15T tokens）：使用标准 cosine schedule，混合配比以 Web 为主（$\sim$50\%），代码 17\%，多语种 15\%。
+
+    \item \textbf{Annealing 阶段}（最后 $\sim$40B tokens，约总量的 0.3\%）：
+    \begin{itemize}
+        \item \textbf{配比切换}：大幅提高高质量数据的权重——更多来自精选学术论文、高质量 QA、优质代码库
+        \item \textbf{学习率线性衰减至 0}：从 annealing 起点的 lr 线性降到 0
+        \item \textbf{效果}：annealing 40B tokens 在 MMLU 上贡献了约 \textbf{+3 个百分点}的提升——相对 15T 主阶段，这 0.3\% 的数据量产出了不成比例的收益
+    \end{itemize}
+\end{enumerate}
+
+\subsection{OLMo 2 的 Cool-down 策略}
+
+OLMo 2（AI2, 2024）采用了 \textbf{WSD scheduler}（Warmup--Stable--Decay）：
+
+\begin{center}
+\small
+\begin{tabular}{@{}l l l@{}}
+\toprule
+\textbf{阶段} & \textbf{学习率} & \textbf{数据} \\
+\midrule
+Warmup & $0 \to \eta_{\max}$ & 标准 Dolma 配比 \\
+Stable & $\eta_{\max}$（恒定） & 标准 Dolma 配比 \\
+Decay (Cool-down) & $\eta_{\max} \to 0$ & 切换至高质量子集 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+OLMo 2 的关键发现：
+\begin{itemize}
+    \item Cool-down 阶段使用 \textbf{Dolma 的高质量子集}（经更严格过滤），仅占总 token 的 $\sim$1\%
+    \item \textbf{WSD 比 cosine schedule 更灵活}：stable 阶段可以随时停下来接 decay——不需要预设总步数
+    \item Cool-down 阶段贡献了下游评估的 \textbf{2--5 个百分点}提升
+\end{itemize}
+
+\begin{theorem}{Annealing 的协同效应 / Synergy of Annealing}{ch10:thm:annealing}
+Annealing 的核心洞察是在 decay 阶段\textbf{同时}进行两个操作：
+\begin{enumerate}
+    \item 降低学习率（lr $\to$ 0）
+    \item 切换到高质量数据
+\end{enumerate}
+两个操作的协同效应大于各自单独的效果。直觉上：低 lr 使模型只做``微调''，高质量数据确保这些微调方向是正确的。
+\end{theorem}
+
+% ── TikZ 图 6：数据处理流水线（完整）──
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    stage/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1!15, minimum width=2.4cm, minimum height=1.2cm, font=\small\bfseries, text=textmain, align=center},
+    stage/.default=defblue,
+    arrow/.style={-Stealth, very thick, draw=textmuted!50},
+    note/.style={font=\scriptsize, color=textmuted, align=center}
+]
+
+% Stages
+\node[stage=defblue] (crawl) at (0, 0) {网页抓取\\Crawl};
+\node[stage=thmgreen] (extract) at (3, 0) {文本抽取\\Extract};
+\node[stage=exorange] (filter) at (6, 0) {质量过滤\\Filter};
+\node[stage=vocabpurple] (dedup) at (9, 0) {去重\\Dedup};
+\node[stage=redprimary] (mix) at (12, 0) {配比混合\\Mix};
+
+% Arrows
+\draw[arrow] (crawl) -- (extract);
+\draw[arrow] (extract) -- (filter);
+\draw[arrow] (filter) -- (dedup);
+\draw[arrow] (dedup) -- (mix);
+
+% Notes below
+\node[note, below=10pt of crawl] {Common Crawl\\100T+ tokens};
+\node[note, below=10pt of extract] {Trafilatura\\去除 boilerplate};
+\node[note, below=10pt of filter] {Gopher 规则\\+ 模型分类器};
+\node[note, below=10pt of dedup] {MinHash+LSH\\+ 精确哈希};
+\node[note, below=10pt of mix] {领域配比\\Curriculum};
+
+% Additional sources feeding into mix
+\node[stage=accentgold, minimum width=1.8cm, minimum height=0.8cm] (code) at (10, 2) {代码};
+\node[stage=accentgold, minimum width=1.8cm, minimum height=0.8cm] (books) at (12, 2) {书籍};
+\node[stage=accentgold, minimum width=1.8cm, minimum height=0.8cm] (paper) at (14, 2) {论文};
+
+\draw[-Stealth, thick, draw=accentgold!60] (code) -- (mix);
+\draw[-Stealth, thick, draw=accentgold!60] (books) -- (mix);
+\draw[-Stealth, thick, draw=accentgold!60] (paper) -- (mix);
+
+% Output
+\node[stage=redprimary, minimum width=2cm, minimum height=0.8cm] (out) at (12, -2.5) {训练 Tokens};
+\draw[arrow] (mix) -- (out);
+
+\end{tikzpicture}
+\caption{完整的预训练数据处理流水线。网页数据经过抓取、抽取、过滤、去重后，与代码、书籍、论文等特殊数据源按配比混合，最终输出可用于训练的 token 序列。}
+\label{fig:ch10:full-pipeline}
+\end{figure}
+
+
+% ============================================================
+\section{Synthetic Data / \cn{合成数据}}
+\label{sec:ch10-synthetic}
+% ============================================================
+
+当高质量自然数据不够用时，一个自然的想法是\textbf{用模型来生成训练数据}——即\vocabterm{synthetic data}{合成数据}。过去两年的实践表明，合成数据既能带来惊人的提升，也隐藏着微妙的陷阱。
+
+\subsection{Phi 系列：教科书质量的合成数据}
+
+Microsoft 的 \textbf{Phi} 系列（Gunasekar et al., 2023）是合成数据用于预训练的标志性工作。
+
+\begin{example}{Phi-1 的核心思路}{ch10:ex:phi}
+Phi 系列的核心方法：
+\begin{enumerate}
+    \item 用 GPT-3.5/4 生成\textbf{教科书质量}（textbook-quality）的文本——不是 Web 爬取的噪声数据，而是\textbf{结构清晰、循序渐进、概念准确}的教学文本
+    \item \textbf{Phi-1}（1.3B 参数）仅用 $\sim$7B 高质量 token（含 $\sim$1B 合成教科书数据）训练，在 HumanEval 上达到 \textbf{50.6\%}——超过了 10$\times$ 大的模型
+    \item \textbf{Phi-1.5}（1.3B）扩展到常识推理：合成 20B ``教科书级'' token，多个 benchmark 匹配 Llama 2-7B
+\end{enumerate}
+\end{example}
+
+Phi 系列的核心论点是：\textbf{数据质量可以补偿模型规模}。``Textbooks Are All You Need'' 确实展示了在受限计算预算下，精心设计的合成数据能大幅提高数据效率。
+
+\subsection{Self-Instruct 工作流}
+
+\textbf{Self-Instruct}（Wang et al., 2023）是另一条路线：不用人工写指令数据，而是让 LLM 自己生成指令-回答对。
+
+工作流程：
+\begin{enumerate}
+    \item 从少量人工种子指令（$\sim$175 条）出发
+    \item 让 LLM 根据种子指令\textbf{生成新指令}
+    \item 让 LLM 对新指令\textbf{生成回答}
+    \item 过滤低质量样本（去重、格式检查）
+    \item 将新的（指令, 回答）对加入种子池，\textbf{迭代}
+\end{enumerate}
+
+Self-Instruct 生成了 \textbf{52K 条}指令数据，用于 fine-tune GPT-3 达到接近 InstructGPT 的效果。后来的 \textbf{Alpaca}（Stanford, 2023）用类似方法从 GPT-3.5 蒸馏出 52K 数据来 fine-tune LLaMA-7B。
+
+\subsection{Web-Rephrase：改写真实数据}
+
+第三条路线不凭空生成，而是\textbf{改写已有的 Web 数据}：
+\begin{itemize}
+    \item 取一段质量参差的 Web 文本
+    \item 让 LLM 将其改写为教科书/百科全书风格——保留事实内容，提升表达质量
+    \item 改写后的文本保持了 Web 数据的\textbf{多样性}（覆盖各种主题），同时获得了合成数据的\textbf{质量}
+\end{itemize}
+
+\subsection{合成数据的风险与陷阱}
+
+\begin{center}
+\small
+\begin{tabular}{@{}L{3cm} L{4.5cm} L{4.5cm}@{}}
+\toprule
+\textbf{方法} & \textbf{优势} & \textbf{风险} \\
+\midrule
+Phi（教科书生成） & 极高的数据效率 & 多样性受限于 prompt 设计 \\
+Self-Instruct    & 低成本扩展指令数据 & 幻觉错误会被放大 \\
+Web-Rephrase     & 保留 Web 多样性 & 风格同质化 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{definition}{Model Collapse / 模型坍缩}{ch10:def:collapse}
+\vocabterm{Model collapse}{模型坍缩}（Shumailov et al., 2023）是指当用模型 $A$ 的输出训练模型 $B$，再用 $B$ 的输出训练 $C$，如此多代迭代后，数据分布的\textbf{尾部会坍缩}——少数类别逐渐消失，输出多样性急剧下降。
+
+形式化地，设第 $n$ 代模型的输出分布为 $p_n$，则：
+\[
+\text{Var}(p_n) \xrightarrow{n \to \infty} 0
+\]
+即分布的方差随迭代代数趋向于零，所有样本趋向于均值——\textbf{多样性消亡}。
+\end{definition}
+
+合成数据的其他风险：
+\begin{itemize}
+    \item \textbf{风格同质化}（stylistic homogenization）：所有合成文本都趋向于一种``LLM 腔''——流畅但缺乏个性。过多合成数据会让模型的输出多样性下降
+    \item \textbf{幻觉放大}：LLM 生成的事实性错误在被用作训练数据时会被强化
+    \item \textbf{数据泄露}：合成数据可能无意中复制训练集中的内容，污染评估
+\end{itemize}
+
+\begin{templatebox}[合成数据使用准则]
+实践中的经验法则：
+\begin{enumerate}
+    \item 合成数据占比通常控制在 \textbf{10--30\%}，与真实数据混合使用
+    \item 纯合成数据训练在小模型上有效（如 Phi-1），但在大模型上可能因多样性不足而饱和
+    \item 在\textbf{可验证领域}（如数学），优先使用保答案等价的数据增强方法，而非自由生成
+    \item 始终保留人类创作的真实数据作为``锚点''，防止 model collapse
+\end{enumerate}
+\end{templatebox}
+
+
+% ============================================================
+\section{Impact of Data on Models / \cn{数据对模型的影响}}
+\label{sec:ch10-impact}
+% ============================================================
+
+\subsection{Data-Constrained Scaling Law}
+
+当高质量数据被用尽时，一个核心问题是：\textbf{重复训练同一批数据的边际收益如何变化}？
+
+\begin{theorem}{Data-Constrained Scaling Law}{ch10:thm:data-constrained}
+Muennighoff et al.\,(2023) 系统研究了数据不够时重复训练的 scaling 行为。设 $U$ 为不重复（unique）token 数，$R$ 为重复次数（epoch 数），则损失满足经验 scaling 公式：
+\[
+L(R, U) = a \cdot U_{\text{eff}}^{-\alpha} + c, \quad U_{\text{eff}} \approx U \cdot \bigl(1 - e^{-R}\bigr)
+\]
+即重复数据的有效利用率随 $R$ 递减，$(1 - e^{-R})$ 是指数衰减的有效因子。
+\end{theorem}
+
+关键推论——\textbf{4 Epoch 规则}：
+\begin{itemize}
+    \item \textbf{前 4 个 epoch}：$D_{\text{eff}}$ 增长显著，重复训练仍有收益
+    \item \textbf{超过 4 epoch}：$D_{\text{eff}}$ 增长急剧放缓，边际收益趋零
+    \item 定量地：4 epoch 时 $D_{\text{eff}} / D \approx 3.6$，8 epoch 时仅 $\approx 4.1$——后 4 个 epoch 只多贡献 14\% 的有效数据量
+\end{itemize}
+
+\begin{remark}
+直觉上：每次重复看同一条数据，模型从中获取的\textbf{新信息}递减。前几遍模型还在学习新的统计模式；4 遍之后，模型已经``记住''了这些数据——再重复只增加过拟合风险，不提供新的泛化信号。
+\end{remark}
+
+这给出了一条实践指导：\textbf{如果你的 unique 数据量为 $D$，那么总训练 token 最多设为 $4D$}——超过这个阈值不如投资获取新数据或使用合成数据扩增。
+
+\subsection{数据质量 vs.\ 数据数量}
+
+\begin{keypoint}
+数据对模型的影响可以总结为以下几个核心原则：
+\begin{enumerate}
+    \item \textbf{质量 $>$ 数量}：Phi 系列证明 1.3B 模型 + 7B 精选 token $\approx$ 10$\times$ 大模型 + 低质量数据
+    \item \textbf{去重是免费的提升}：去重后模型稳定提升 1--2 个百分点，且可减少所需 epoch 数
+    \item \textbf{配比是超参数}：配比决定了模型的能力 profile，与模型大小同等重要
+    \item \textbf{末期精加工效果惊人}：0.3\% 的高质量 annealing 数据可以贡献 3+ 个点的提升
+    \item \textbf{重复有上限}：超过 4 epoch 后边际收益趋零
+\end{enumerate}
+\end{keypoint}
+
+\subsection{训练数据与评估的关系}
+
+训练数据的选择会通过多种渠道影响模型评估：
+\begin{itemize}
+    \item \textbf{数据污染}（data contamination）：如果评估 benchmark 的测试集出现在训练数据中，评估结果会虚高。现代数据流水线都会对主流 benchmark 做去污染处理（decontamination）
+    \item \textbf{分布偏移}（distribution shift）：模型在训练分布内表现好，在分布外表现差。数据配比直接决定了``分布内''的范围
+    \item \textbf{记忆 vs.\ 泛化}：模型可能记住训练数据中的特定事实而非学到通用能力，这在低重复数据上更明显
+\end{itemize}
+
+
+% ============================================================
+\section{Summary / \cn{本章小结}}
+\label{sec:ch10-summary}
+% ============================================================
+
+\begin{examtip}[本章核心要点回顾]
+\begin{enumerate}
+    \item \textbf{数据流水线}：抓取 $\to$ 文本抽取 $\to$ 质量过滤 $\to$ 去重 $\to$ 配比混合。每一步都会丢弃大量数据——从 100T 原始 token 到 $\sim$2T 可用 token。
+
+    \item \textbf{质量过滤}是流水线中最关键的环节，包括基于规则（Gopher 启发式）、基于模型（fastText 分类器、perplexity 过滤）和安全过滤（毒性、PII）三层。
+
+    \item \textbf{去重}是提高数据效率的``免费''手段。MinHash + LSH 是工业标准，阈值通常取 Jaccard $\geq 0.8$。
+
+    \item \textbf{数据配比}对模型能力有一阶影响。代码比例提高可以增强推理能力（跨领域迁移），但会挤压其他领域的容量。DoReMi 提供了自动寻优配比的方法。
+
+    \item \textbf{Annealing / Cool-down}是当前最有效的 curriculum 策略：训练末期用高质量数据 + 降低学习率，两者协同效果 $>$ 各自单独。
+
+    \item \textbf{合成数据}有三条主线（教科书生成、Self-Instruct、Web-Rephrase），核心风险是风格同质化和 model collapse，需与真实数据混合使用。
+
+    \item \textbf{4 Epoch 规则}：数据重复训练超过 4 遍后边际收益趋零，总训练量建议不超过 $4D$。
+\end{enumerate}
+\end{examtip}
+
+
+% ============================================================
+% 练习题
+% ============================================================
+
+\begin{exercise}{数据过滤的 trade-off}{ch10:exer:filtering}
+假设你正在构建一个 LLM 预训练数据集。你有 50T token 的原始 Common Crawl 数据。
+\begin{enumerate}
+    \item 设计一个多级过滤流水线，说明每一级过滤的目标和预期保留比例。
+    \item 讨论：过滤越严格一定越好吗？什么情况下过度过滤反而有害？
+    \item 如果你的目标语言是中文（而非英文），过滤策略需要做哪些调整？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item 建议流水线：
+    \begin{itemize}
+        \item 语言检测（fastText）+ HTML 抽取 $\to$ 保留 $\sim$30\%
+        \item Gopher 启发式规则 $\to$ 保留 $\sim$50\%
+        \item fastText 质量分类器 $\to$ 保留 $\sim$60\%
+        \item MinHash+LSH 去重 $\to$ 保留 $\sim$70\%
+        \item 安全过滤 $\to$ 保留 $\sim$90\%
+        \item 最终保留率 $\approx 0.3 \times 0.5 \times 0.6 \times 0.7 \times 0.9 \approx 5.7\%$，约 2.85T token
+    \end{itemize}
+
+    \item 过度过滤的风险：
+    \begin{itemize}
+        \item 以 Wikipedia 为标准的分类器会系统性排除口语化、方言、小众话题等内容，导致模型知识偏狭
+        \item 过严的质量阈值可能导致数据量不足，训练不充分
+        \item 数据多样性下降会限制模型的泛化能力
+    \end{itemize}
+
+    \item 中文调整：
+    \begin{itemize}
+        \item Gopher 规则中的英文特定检测（如停用词 ``the'', ``be'' 检测）需替换为中文特征
+        \item 字符分布检查需要考虑 CJK 字符集
+        \item 质量分类器的正样本应使用中文 Wikipedia 和高质量中文出版物
+        \item 中文数据量级远小于英文，过滤阈值可能需要适当放宽
+    \end{itemize}
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{DoReMi 的 excess loss}{ch10:exer:doremi}
+在 DoReMi 框架中，假设有 3 个领域，reference model 的 loss 分别为 $\mathcal{L}_1^{\text{ref}} = 2.0$, $\mathcal{L}_2^{\text{ref}} = 3.5$, $\mathcal{L}_3^{\text{ref}} = 1.5$，proxy model 当前的 loss 分别为 $\mathcal{L}_1^{\text{proxy}} = 2.8$, $\mathcal{L}_2^{\text{proxy}} = 3.8$, $\mathcal{L}_3^{\text{proxy}} = 2.5$。当前权重为 $\mathbf{q} = (1/3, 1/3, 1/3)$，学习率 $\eta = 1.0$。
+\begin{enumerate}
+    \item 计算各领域的 excess loss。
+    \item 执行一步指数上升更新，求新的权重 $\mathbf{q}^{(1)}$。
+    \item 解释为什么领域 3 获得了最大的权重增加。
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item Excess loss：
+    \begin{align*}
+    \ell_1^{\text{excess}} &= 2.8 - 2.0 = 0.8 \\
+    \ell_2^{\text{excess}} &= 3.8 - 3.5 = 0.3 \\
+    \ell_3^{\text{excess}} &= 2.5 - 1.5 = 1.0
+    \end{align*}
+
+    \item 指数上升更新（$\eta = 1.0$）：
+    \begin{align*}
+    \tilde{q}_1 &= \frac{1}{3} \cdot e^{1.0 \cdot 0.8} = \frac{1}{3} \cdot 2.226 = 0.742 \\
+    \tilde{q}_2 &= \frac{1}{3} \cdot e^{1.0 \cdot 0.3} = \frac{1}{3} \cdot 1.350 = 0.450 \\
+    \tilde{q}_3 &= \frac{1}{3} \cdot e^{1.0 \cdot 1.0} = \frac{1}{3} \cdot 2.718 = 0.906
+    \end{align*}
+    归一化：总和 $= 0.742 + 0.450 + 0.906 = 2.098$
+    \[
+    \mathbf{q}^{(1)} = \left(\frac{0.742}{2.098},\; \frac{0.450}{2.098},\; \frac{0.906}{2.098}\right) \approx (0.354,\; 0.214,\; 0.432)
+    \]
+
+    \item 领域 3 的 excess loss 最大（1.0），说明相比 reference model，proxy model 在领域 3 上退步最多——即领域 3 的``可改进空间''最大。DoReMi 的设计就是让数据权重流向最需要改进的领域。注意虽然领域 2 的 raw loss 最高（3.8），但它的 excess loss 最小（0.3），说明 reference model 在领域 2 上本来就差，这是领域本身的难度造成的，而非模型的改进空间。
+\end{enumerate}
+\end{solution}
+
+\begin{exercise}{合成数据与 Model Collapse}{ch10:exer:synthetic}
+\begin{enumerate}
+    \item 解释为什么纯合成数据训练在多代迭代后会导致 model collapse。
+    \item 提出至少两种缓解 model collapse 的策略。
+    \item Phi-1 用合成数据取得了突破性效果，但为什么这个方法不能简单地扩展到更大的模型？
+\end{enumerate}
+\end{exercise}
+
+\begin{solution}
+\begin{enumerate}
+    \item Model collapse 的根本原因是\textbf{信息丢失的累积}。模型只能近似（而非精确复制）其训练数据的分布。每一代训练，分布的\textbf{低概率区域}（尾部）都会被进一步低估——因为这些区域在合成数据中出现得更少。经过多代迭代，尾部信息彻底消失，分布坍缩到几个高频模式上。
+
+    \item 缓解策略：
+    \begin{itemize}
+        \item \textbf{始终混合真实数据}：保持一定比例（$\geq$70\%）的人类创作数据作为``分布锚点''
+        \item \textbf{多样性增强}：在合成时使用高温度采样、多种 prompt 模板、不同的生成模型
+        \item \textbf{质量验证}：在可验证领域（如数学），使用 ground truth 验证合成数据的正确性
+        \item \textbf{限制迭代代数}：不超过 2--3 代的模型到数据循环
+    \end{itemize}
+
+    \item Phi-1 的方法难以直接扩展的原因：
+    \begin{itemize}
+        \item \textbf{多样性瓶颈}：合成数据的多样性受限于 prompt 设计。小模型所需 token 少，多样性足够；大模型需要更多 token，合成数据的覆盖面不够
+        \item \textbf{风格同质化}：大量合成文本趋向于相似的``LLM 腔''，缺乏真实数据的语言多样性
+        \item \textbf{成本}：生成 15T token 的合成数据本身的计算成本可能超过直接训练模型的成本
+    \end{itemize}
+\end{enumerate}
+\end{solution}
